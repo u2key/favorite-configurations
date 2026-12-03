@@ -57,9 +57,82 @@ class MySQLManager():
   def update(self, query):
     self.mysql_cursor.execute(query)
     self.mysql_connection.commit()
+  def execute(self, query, params=()):
+    # Values are passed separately, so names with quotes cannot break the query.
+    self.mysql_cursor.execute(query, params)
+    if self.mysql_cursor.with_rows:
+      return self.mysql_cursor.fetchall()
+    self.mysql_connection.commit()
+    return []
+
+# Tables and columns that this script and the slack-archiver page (file-uploader
+# repository) expect. ensure_schema() runs at start-up: a missing table is created and
+# missing columns are added. Columns that exist with another type are only reported,
+# because changing them could cut off archived data.
+SCHEMA = {
+  MYSQL_TABLE: [
+    ("id",        "int NOT NULL AUTO_INCREMENT"),
+    ("user",      "text"),
+    ("channel",   "text"),
+    ("text",      "mediumtext"),
+    ("name",      "text"),
+    ("data",      "text"),
+    ("date",      "varchar(10)"),
+    ("time",      "varchar(8)"),
+    ("thread_ts", "varchar(32) DEFAULT NULL"),
+  ],
+  "SlackUsers": [
+    ("id",        "int NOT NULL AUTO_INCREMENT"),
+    ("user_id",   "text"),
+    ("user_name", "text"),
+    ("icon_url",  "text"),
+  ],
+}
+
+# Column types by kind. Strings, dates and times hold the same values here ("2026-12-04"),
+# so they are not reported. Text that may be too short for a long message is widened.
+STRING_LIKE = {"string", "text", "mediumtext", "longtext", "date"}
+SAFE_WIDENING = {("text", "mediumtext"), ("string", "mediumtext"), ("text", "longtext"), ("mediumtext", "longtext"), ("string", "text")}
+def column_family(column_type):
+  base = column_type.lower().split("(")[0].split(" ")[0]
+  if base in ("varchar", "char", "tinytext"):
+    return "string"
+  if base in ("date", "time", "datetime", "timestamp"):
+    return "date"
+  if base in ("int", "integer", "bigint", "smallint", "mediumint", "tinyint"):
+    return "int"
+  return base
+
+def ensure_schema(manager):
+  for table, columns in SCHEMA.items():
+    found = manager.execute(
+      "SELECT COLUMN_NAME, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s",
+      (table,))
+    if len(found) == 0:
+      definition = ", ".join(f"`{name}` {kind}" for name, kind in columns)
+      manager.execute(f"CREATE TABLE `{table}` ({definition}, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
+      print(f"Schema: created table {table}")
+      continue
+    existing = {row['COLUMN_NAME'].lower(): str(row['COLUMN_TYPE']).lower() for row in found}
+    for name, kind in columns:
+      if name.lower() not in existing:
+        manager.execute(f"ALTER TABLE `{table}` ADD COLUMN `{name}` {kind}")
+        print(f"Schema: added {table}.{name} ({kind})")
+      else:
+        have = column_family(existing[name.lower()])
+        want = column_family(kind)
+        if have == want:
+          continue
+        if (have, want) in SAFE_WIDENING:
+          # Only ever made larger, so nothing archived can be cut off.
+          manager.execute(f"ALTER TABLE `{table}` MODIFY COLUMN `{name}` {kind}")
+          print(f"Schema: widened {table}.{name} from {existing[name.lower()]} to {kind}")
+        elif not ({have, want} <= STRING_LIKE):
+          print(f"Schema: {table}.{name} is {existing[name.lower()]}, expected {kind} (left as it is)")
 
 man = MySQLManager()
 man.connect()
+ensure_schema(man)
 
 def mysql_insert(user, channel, text, name, data, date, time, thread_ts):
   text = text.replace('\\', '\\\\').replace('\'', '\\\'')
@@ -97,22 +170,38 @@ def get_ts(enforce=False, ddays=7, dhours=0, dminutes=3):
       f.write(f"{logged_ts}\n{now_ts}\n")
   return [start_ts.strftime('%s'), end_ts.strftime('%s')]
 
+# Users and their profile pictures. The name is stored once (archived messages refer to
+# it); the picture URL is kept up to date for the slack-archiver page.
 def get_users():
   users = {}
   headers = {}
   headers['Authorization'] = f"Bearer {SLACK_API_TOKEN}"
-  data = requests.get(SLACK_USERS, headers=headers).json()
-  if 'members' in data:
-    mems = data['members']
-    for i in range(len(mems)):
-      if 'id' not in mems[i]: continue
-      users[mems[i]['id']] = mems[i]['real_name'] if 'real_name' in mems[i] else ""
-      if 'name' in mems[i]:
-        users[mems[i]['id']] = mems[i]['name']    if users[mems[i]['id']] == "" else users[mems[i]['id']]
-      users[mems[i]['id']] = re.sub(r"[\u3000 \t]", "", users[mems[i]['id']])
-      result = man.select(f"select * from SlackUsers where user_id='{mems[i]['id']}';")
-      if len(result) == 0:
-        man.insert(f"insert into SlackUsers(id,user_id,user_name) values(0,'{mems[i]['id']}','{users[mems[i]['id']]}')") 
+  members = []
+  cursor = ""
+  for page in range(50):
+    params = {"limit": 200}
+    if cursor:
+      params["cursor"] = cursor
+    data = requests.get(SLACK_USERS, headers=headers, params=params).json()
+    if not data.get('ok'):
+      print(f"users.list failed: {data.get('error')} {data.get('needed', '')}")
+    members += data.get('members', [])
+    cursor = data.get('response_metadata', {}).get('next_cursor', "")
+    if not cursor:
+      break
+  for mem in members:
+    if 'id' not in mem: continue
+    user_id = mem['id']
+    name = mem.get('real_name', "") or mem.get('name', "")
+    users[user_id] = re.sub(r"[\u3000 \t]", "", name)
+    profile = mem.get('profile', {})
+    icon_url = profile.get('image_72') or profile.get('image_48') or ""
+    result = man.execute("SELECT id, icon_url FROM SlackUsers WHERE user_id=%s", (user_id,))
+    if len(result) == 0:
+      man.execute("INSERT INTO SlackUsers(id,user_id,user_name,icon_url) VALUES(0,%s,%s,%s)", (user_id, users[user_id], icon_url))
+    elif icon_url and result[0]['icon_url'] != icon_url:
+      man.execute("UPDATE SlackUsers SET icon_url=%s WHERE user_id=%s", (icon_url, user_id))
+      print(f"Icon updated: {users[user_id]}")
   return users
 
 def get_chs():
