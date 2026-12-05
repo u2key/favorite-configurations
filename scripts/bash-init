@@ -51,6 +51,12 @@ if [ -f ${HOME}/favorite-configurations/scripts/bash-set-completion ]; then
   . ${HOME}/favorite-configurations/scripts/bash-set-completion
 fi
 
+# Remote Control of Claude Code for the folders of its config file; see the
+# comment at the top of scripts/claude-rc-autostart.
+if [[ $- == *i* ]] && command -v claude-rc-autostart >/dev/null 2>&1; then
+  claude-rc-autostart
+fi
+
 if [ ! -f ${HOME}/favorite-configurations/scripts/yt-dlp ]; then
   if [ "$(uname -m)" = "x86_64" ]; then
     echo "wget https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux -O ${HOME}/favorite-configurations/scripts/yt-dlp" 

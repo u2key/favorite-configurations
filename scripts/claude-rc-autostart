@@ -1,0 +1,146 @@
+#!/bin/bash
+# Starts Claude Code with Remote Control in a tmux session rc-<folder> for
+# every folder of the config file that has no Claude running. Called at
+# every interactive shell start (scripts/bash-init, once scripts/ is on
+# PATH); safe to call again. Each call checks every folder of the list, so
+# it also
+#   - starts folders newly added to the list,
+#   - restarts folders whose Claude has stopped: their rc-<folder> window,
+#     kept open to show how Claude stopped, is saved to
+#     ~/.cache/claude-rc-autostart/rc-<folder>.log and replaced, and
+#   - says which rc-<folder> waits for an answer (a folder Remote Control
+#     has not seen yet asks once whether to trust it and for a spawn mode).
+# Look at one with `tmux attach -t rc-<folder>` (detach: Ctrl-b d).
+#
+# Config file
+#   ~/.config/claude-rc-autostart.conf, or the file the environment
+#   variable CLAUDE_RC_AUTOSTART_CONFIG names, e.g. in bash-init before the
+#   call:
+#     export CLAUDE_RC_AUTOSTART_CONFIG=~/favorite-configurations/claude-rc.conf
+#   One folder per line; empty lines and lines starting with # are skipped:
+#     FOLDER                 a new Remote Control session
+#                            (claude rc --permission-mode auto)
+#     FOLDER session_...     that Remote Control session again
+#                            (claude rc --permission-mode auto --session-id ...);
+#                            one that is gone is replaced by a new session,
+#                            whose id then takes its place in the file
+#     FOLDER resume:UUID     that interactive session again, with Remote
+#                            Control (claude --resume UUID --remote-control);
+#                            UUID as in ~/.claude/projects/<folder>/UUID.jsonl
+#   FOLDER may start with ~. A Remote Control session's id (session_...) is
+#   in its address at claude.ai/code. Example:
+#     ~/my-project       session_01AbCdEfGhIjKlMnOpQrStUv
+#     ~/other-project    resume:01234567-89ab-cdef-0123-456789abcdef
+#     ~/new-project
+config="${CLAUDE_RC_AUTOSTART_CONFIG:-$HOME/.config/claude-rc-autostart.conf}"
+claude="$HOME/.local/bin/claude"
+logdir="${XDG_CACHE_HOME:-$HOME/.cache}/claude-rc-autostart"
+self="$(readlink -f "${BASH_SOURCE[0]}")"
+
+# `claude-rc-autostart --run [SESSION]`: what runs in a tmux window, in its
+# folder. SESSION is the second field of the folder's line.
+if [ "$1" = --run ]; then
+  session="$2"
+  log="$logdir/rc-$(basename "$PWD").log"
+
+  # Replaces session id $1 in the config with the id of the Remote Control
+  # session `claude rc` starts here. `claude rc` records it in
+  # ~/.claude/projects/<folder, non-alphanumerics as ->/bridge-pointer.json;
+  # wait (up to 2 minutes) for that file to change, then use its sessionId.
+  record_new_session() {
+    local old="$1" marker pointer new i
+    pointer="$HOME/.claude/projects/$(readlink -f "$PWD" | sed 's/[^A-Za-z0-9]/-/g')/bridge-pointer.json"
+    marker="$(mktemp)"
+    for ((i = 0; i < 120; i++)); do
+      sleep 1
+      [ "$pointer" -nt "$marker" ] || continue
+      new="$(sed -n 's/.*"sessionId":"\(session_[A-Za-z0-9]*\)".*/\1/p' "$pointer")"
+      [ -n "$new" ] && [ "$new" != "$old" ] || continue
+      mkdir -p "$logdir"
+      if sed -i "s/\\b$old\\b/$new/" "$config"; then
+        echo "$(date '+%F %T') $PWD: $old is gone; the config now names $new" >>"$log"
+      fi
+      break
+    done
+    rm -f "$marker"
+  }
+
+  case "$session" in
+    '') "$claude" rc --permission-mode auto ;;
+    resume:*) "$claude" --resume "${session#resume:}" --remote-control ;;
+    *)
+      # A Remote Control session that was archived or has expired cannot be
+      # reattached: start a new one in its place, and put its id in the
+      # config so that the next start reattaches that one.
+      err="$(mktemp)"
+      "$claude" rc --permission-mode auto --session-id "$session" 2> >(tee "$err" >&2)
+      status=$?
+      wait $! 2>/dev/null  # let tee finish writing $err
+      if [ "$status" -ne 0 ] && grep -q "not found" "$err"; then
+        echo
+        echo "Remote Control session $session is gone; starting a new one."
+        echo "Its id replaces $session in $config (see $log)."
+        rm -f "$err"
+        record_new_session "$session" &
+        "$claude" rc --permission-mode auto
+      else
+        rm -f "$err"
+        (exit "$status")
+      fi
+      ;;
+  esac
+  status=$?
+  echo
+  echo "claude stopped ($status). The next shell start restarts it; Enter closes this window."
+  read -r _
+  exit "$status"
+fi
+
+[ -r "$config" ] && [ -x "$claude" ] && command -v tmux >/dev/null 2>&1 || exit 0
+
+# Folders some Claude process of this user is running in. Only Claude Code
+# itself counts (its executable is one of ~/.local/share/claude/versions/),
+# not a shell or an editor that merely mentions "claude".
+running_folders() {
+  local pid
+  for pid in $(pgrep -u "$(id -u)" -f claude); do
+    case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
+      */claude/versions/*) readlink -f "/proc/$pid/cwd" 2>/dev/null ;;
+    esac
+  done
+}
+
+exec 9>"/tmp/claude-rc-autostart-$(id -u).lock"
+flock -n 9 || exit 0  # another shell is checking them right now
+# tmux and the Claude sessions it starts must not inherit the lock (9>&-
+# below), or they would hold it as long as they run.
+running="$(running_folders)"
+now="$(date +%s)"
+while read -r folder session _; do
+  case "$folder" in ''|'#'*) continue ;; esac
+  folder="${folder/#\~/$HOME}"
+  [ -d "$folder" ] || continue
+  grep -qxF "$(readlink -f "$folder")" <<<"$running" && continue
+  name="rc-$(basename "$folder")"
+  # tmux display succeeds with an empty answer for a session that is gone.
+  created="$(tmux display -p -t "=$name:" '#{session_created}' 2>/dev/null 9>&-)"
+  if [ -n "$created" ]; then
+    # Started less than a minute ago: Claude may not be up yet.
+    [ $((now - created)) -lt 60 ] && continue
+    # Claude no longer runs there: keep what the window shows, then replace it.
+    mkdir -p "$logdir"
+    { echo "=== $(date '+%F %T') (window created $(date -d "@$created" '+%F %T'))"
+      tmux capture-pane -p -J -S -200 -t "=$name:" 9>&-
+    } >>"$logdir/$name.log"
+    tmux kill-session -t "=$name" 9>&-
+  fi
+  tmux new-session -d -s "$name" -c "$folder" bash "$self" --run "$session" 9>&-
+done <"$config"
+
+# A folder Remote Control has not seen yet waits for a person to trust it
+# (and to choose a spawn mode) once; say so, as nothing else would show it.
+for name in $(tmux ls -F '#{session_name}' 2>/dev/null 9>&- | grep '^rc-'); do
+  if tmux capture-pane -p -t "=$name:" 9>&- 2>/dev/null | grep -v '^[[:space:]]*$' | tail -3 | grep -qE '\[y/N\]|Choose \[1/2\]'; then
+    echo "claude-rc-autostart: $name waits for an answer: tmux attach -t $name (leave it with Ctrl-b d)" >&2
+  fi
+done
