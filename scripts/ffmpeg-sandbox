@@ -41,15 +41,48 @@ if [ ! -x "${PROGRAM}" ]; then
 fi
 
 # Removes C0 control characters but tab, newline and carriage return, DEL
-# and the C1 controls (U+0080-U+009F) from the program's messages.
+# and the C1 controls (U+0080-U+009F) from the program's messages. Passes
+# on what it gets at once, not line by line: ffmpeg's progress line ends
+# with a carriage return, not a newline.
 filter_output() {
-  LC_ALL=C sed -u -e 's/[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]//g' -e 's/\xc2[\x80-\x9f]//g'
+  python3 -I -c '
+import os, re
+bad = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\xc2[\x80-\x9f]")
+held = b""
+while True:
+    chunk = os.read(0, 65536)
+    if not chunk:
+        break
+    data = held + chunk
+    held = b"\xc2" if data.endswith(b"\xc2") else b""
+    data = bad.sub(b"", data[:len(data) - len(held)])
+    while data:
+        data = data[os.write(1, data):]
+os.write(1, bad.sub(b"", held))
+'
+}
+
+# run_filtered COMMAND...: runs COMMAND with stdin from /dev/null and its
+# stderr through filter_output, and waits for both, so that every message is
+# out before this script ends (a filter left running after it could print
+# after the shell prompt, or be stopped by the terminal).
+run_filtered() {
+  local status
+  { "$@" </dev/null 2>&1 1>&3 3>&- | filter_output >&2; status=${PIPESTATUS[0]}; } 3>&1
+  return "${status}"
 }
 
 ulimit -c 0
+# Messages reach the terminal through filter_output, a pipe, and ffmpeg
+# shows no progress when its stderr is not a terminal: ask for it (also when
+# the caller's log copies it, FFMPEG_SANDBOX_STATS=1).
+if { [ -t 2 ] || [ "${FFMPEG_SANDBOX_STATS}" = "1" ]; } && [ "${PROGRAM}" = "/usr/bin/ffmpeg" ]; then
+  set -- -stats "$@"
+fi
 if [ "${FFMPEG_SANDBOX}" = "off" ]; then
   echo "ffmpeg-sandbox: FFMPEG_SANDBOX=off, running ${PROGRAM} without a sandbox" >&2
-  exec "${PROGRAM}" "$@" </dev/null 2> >(filter_output >&2)
+  run_filtered "${PROGRAM}" "$@"
+  exit
 fi
 if ! command -v bwrap >/dev/null 2>&1; then
   echo "ffmpeg-sandbox: bwrap (bubblewrap) is not installed; install it, or set FFMPEG_SANDBOX=off to run unconfined" >&2
@@ -102,5 +135,12 @@ done
 BWRAP_OPT+=(--chdir "${RW_PATHS[0]:-/tmp}")
 
 # The seccomp filter is read from file descriptor 9.
-exec 9< <("${SCRIPT_DIR}/ffmpeg-seccomp")
-exec bwrap "${BWRAP_OPT[@]}" --seccomp 9 "${PROGRAM}" "$@" </dev/null 2> >(filter_output >&2)
+SECCOMP_FILE="$(mktemp)" || exit 1
+if ! "${SCRIPT_DIR}/ffmpeg-seccomp" >"${SECCOMP_FILE}"; then
+  rm -f -- "${SECCOMP_FILE}"
+  echo "ffmpeg-sandbox: could not make the seccomp filter" >&2
+  exit 1
+fi
+exec 9<"${SECCOMP_FILE}"
+rm -f -- "${SECCOMP_FILE}"
+run_filtered bwrap "${BWRAP_OPT[@]}" --seccomp 9 "${PROGRAM}" "$@"

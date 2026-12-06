@@ -41,13 +41,45 @@ url_host() {
   printf '%s\n' "${host,,}"
 }
 
-# Removes the temporary files and stops the loopback server on exit.
+# start_log FILE: copies everything the script and the programs it runs
+# print (stdout and stderr) into FILE (0600), still showing it on the
+# terminal, so that error messages can be read afterwards. The editor gets
+# the terminal itself (TTY_OUT, TTY_ERR); stop_log flushes the copies.
+LOG_FILE=""
+LOG_PIDS=()
+start_log() {
+  LOG_FILE="$1"
+  (umask 077; printf '==== %s %s\n' "$(date '+%F %T')" "${0##*/}" >>"${LOG_FILE}") || exit 1
+  # ffmpeg shows its progress only to a terminal; the sandbox asks for it.
+  if [ -t 2 ]; then
+    export FFMPEG_SANDBOX_STATS=1
+  fi
+  exec {TTY_OUT}>&1 {TTY_ERR}>&2
+  exec > >(exec tee -i -a -- "${LOG_FILE}" >&"${TTY_OUT}")
+  LOG_PIDS+=($!)
+  exec 2> >(exec tee -i -a -- "${LOG_FILE}" >&"${TTY_ERR}")
+  LOG_PIDS+=($!)
+}
+stop_log() {
+  if [ ${#LOG_PIDS[@]} -gt 0 ]; then
+    exec >&"${TTY_OUT}" 2>&"${TTY_ERR}"
+    wait "${LOG_PIDS[@]}" 2>/dev/null
+    LOG_PIDS=()
+  fi
+}
+
+# Removes the temporary files, stops the loopback server and flushes the log
+# on exit.
 TEMP_PATHS=()
 cleanup() {
   stop_loopback
   if [ ${#TEMP_PATHS[@]} -gt 0 ]; then
     rm -rf -- "${TEMP_PATHS[@]}"
   fi
+  if [ -n "${LOG_FILE}" ]; then
+    echo "Log: ${LOG_FILE}" >&2
+  fi
+  stop_log
 }
 trap cleanup EXIT
 trap 'exit 130' INT

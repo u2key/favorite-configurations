@@ -33,6 +33,9 @@
 #     --variable-frame-rate  --no-audio  --rotate 90|180|270  --crop W:H:X:Y
 #     --aspect R  --log-level LEVEL
 #
+# What it and the programs it runs print is also written to OUTPUT.log (the
+# output file name with .log), so that errors can be read afterwards.
+#
 # Safety:
 #   - ffmpeg, curl and yt-dlp, which read the untrusted data, run in a sandbox
 #     (ffmpeg-sandbox). ffmpeg sees only the files it converts and an empty
@@ -128,6 +131,7 @@ ALLOW_HOSTS=()
 if is_url "${INPUT_FILE}"; then
   ALLOW_HOSTS+=("$(url_host "${INPUT_FILE}")")
 fi
+start_log "${OUTPUT_FILE%.*}.log"
 make_work_dir "${OUTPUT_DIR}"
 
 # Makes the URIs of an m3u8 playlist (stdin) absolute against URL $1.
@@ -201,7 +205,7 @@ edit_playlist() {
     vi|vim|view|nvim|gvim|vim.*) editor+=(--cmd "set nomodeline" -c "set nomodeline") ;;
   esac
   while true; do
-    "${editor[@]}" "$1"
+    "${editor[@]}" "$1" >&"${TTY_OUT:-1}" 2>&"${TTY_ERR:-2}"
     check_playlist "$1" && return 0
     read -r -p "Edit again? [Y/n] " answer
     case "${answer}" in [nN]*) return 1 ;; esac
@@ -397,6 +401,9 @@ encode() {
   "${SANDBOX}" "${sandbox_opt[@]}" -- "${ffmpeg_opt[@]}"
   local status=$?
   stop_loopback
+  if [ "${status}" -ne 0 ]; then
+    echo "ffmpeg failed (exit status ${status})" >&2
+  fi
   if [ "${status}" -eq 0 ]; then
     publish "${run_dir}/output" "${output}" || status=1
   fi
