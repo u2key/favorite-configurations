@@ -11,6 +11,14 @@
 #     --keep-icc                keep the ICC color profile (copied as it is;
 #                               without it wide-gamut pictures, such as
 #                               Display P3 photos, look a little duller)
+#     --cookie NAME=VALUE       send this cookie (repeat for more) to the sites
+#                               of the input URLs and their subdomains
+#                               (www.google.com -> .google.com), Secure for
+#                               https, without expiry
+#     --cookies FILE            send the cookies of FILE (a Netscape
+#                               cookies.txt) to the hosts they belong to; they
+#                               reach ffmpeg through a loopback redirect
+#                               (ffmpeg-loopback), never on a command line
 #     --referer URL  --pix-format FMT  --size WxH  --rotate 90|180|270
 #     --crop W:H:X:Y  --aspect R  --log-level LEVEL
 #
@@ -19,12 +27,15 @@
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 SANDBOX="${SCRIPT_DIR}/ffmpeg-sandbox"
+LOOPBACK="${SCRIPT_DIR}/ffmpeg-loopback"
 USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 MAX_PIXELS=$((16384 * 16384))  # refuse larger pictures (memory bombs)
 
 LOG_LEVEL="warning"
 INPUT_FILES=()
 REFERER=""
+COOKIES=""
+COOKIE_PAIRS=()
 PIX_FORMAT=""
 ROTATE="0"
 SIZE=""
@@ -53,6 +64,8 @@ while [ $# -gt 0 ]; do
       ;;
     --input-file) need_argument "$@"; INPUT_FILES+=("$2"); shift 2 ;;
     --referer) need_argument "$@"; REFERER="$2"; shift 2 ;;
+    --cookies) need_argument "$@"; COOKIES="$2"; shift 2 ;;
+    --cookie) need_argument "$@"; COOKIE_PAIRS+=("$2"); shift 2 ;;
     --pix-format) need_argument "$@"; PIX_FORMAT="$2"; shift 2 ;;
     --rotate) need_argument "$@"; ROTATE="$2"; shift 2 ;;
     --size) need_argument "$@"; SIZE="$2"; shift 2 ;;
@@ -71,6 +84,66 @@ if [ -n "${REFERER}" ] && ! [[ "${REFERER}" =~ ^https?:// ]]; then
   echo "--referer takes an http(s) URL" >&2
   exit 1
 fi
+
+if [ -n "${COOKIES}" ]; then
+  if [ ! -r "${COOKIES}" ]; then
+    echo "Cannot read the cookies file ${COOKIES}" >&2
+    exit 1
+  fi
+  COOKIES="$(readlink -f -- "${COOKIES}")"
+fi
+# --cookie NAME=VALUE: write the cookies (with those of --cookies) into a
+# private temporary cookies.txt for the sites of the input URLs.
+COOKIE_DIR=""
+if [ ${#COOKIE_PAIRS[@]} -gt 0 ]; then
+  COOKIE_URLS=()
+  for INPUT in "${INPUT_FILES[@]}"; do
+    [[ "${INPUT}" =~ ^https?:// ]] && COOKIE_URLS+=("${INPUT}")
+  done
+  if [ ${#COOKIE_URLS[@]} -eq 0 ]; then
+    echo "--cookie needs an http(s) --input-file to know the site" >&2
+    exit 1
+  fi
+  COOKIE_DIR="$(mktemp -d)" || exit 1
+  install -m 600 /dev/null "${COOKIE_DIR}/cookies.txt" || exit 1
+  (
+    echo "# Netscape HTTP Cookie File"
+    if [ -n "${COOKIES}" ]; then
+      cat -- "${COOKIES}"
+    fi
+    printf '%s\n' "${COOKIE_PAIRS[@]}" | "${SCRIPT_DIR}/ffmpeg-cookies" "${COOKIE_URLS[@]}"
+  ) >"${COOKIE_DIR}/cookies.txt" || { rm -rf -- "${COOKIE_DIR}"; exit 1; }
+  COOKIES="${COOKIE_DIR}/cookies.txt"
+fi
+
+# Starts ffmpeg-loopback redirecting to URL $1 with the cookies, and sets
+# LOOPBACK_URL; stop_loopback stops it.
+LOOPBACK_PID=""
+start_loopback() {
+  coproc LOOPBACK_SERVER { exec "${LOOPBACK}" --redirect "$1" --cookies "${COOKIES}"; }
+  LOOPBACK_PID="${LOOPBACK_SERVER_PID}"
+  LOOPBACK_URL=""
+  read -r -t 10 LOOPBACK_URL <&"${LOOPBACK_SERVER[0]}"
+  if [ -z "${LOOPBACK_URL}" ]; then
+    echo "Could not start ffmpeg-loopback" >&2
+    stop_loopback
+    return 1
+  fi
+}
+stop_loopback() {
+  if [ -n "${LOOPBACK_PID}" ]; then
+    kill "${LOOPBACK_PID}" 2>/dev/null
+    wait "${LOOPBACK_PID}" 2>/dev/null
+    LOOPBACK_PID=""
+  fi
+}
+cleanup() {
+  stop_loopback
+  if [ -n "${COOKIE_DIR}" ]; then
+    rm -rf -- "${COOKIE_DIR}"
+  fi
+}
+trap cleanup EXIT
 
 # Prints a command, quoted so that it can be pasted back into a shell.
 print_command() {
@@ -114,6 +187,13 @@ for INDEX in "${!INPUT_FILES[@]}"; do
   FFMPEG_OPT+=(-analyzeduration 50M -probesize 50M)
   if [[ "${INPUT}" =~ ^https?:// ]]; then
     SANDBOX_OPT+=(--net)
+    if [ -n "${COOKIES}" ]; then
+      if ! start_loopback "${INPUT}"; then
+        STATUS=1
+        continue
+      fi
+      INPUT="${LOOPBACK_URL}"
+    fi
     FFMPEG_OPT+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}")
     if [ -n "${REFERER}" ]; then
       FFMPEG_OPT+=(-referer "${REFERER}")
@@ -151,5 +231,6 @@ for INDEX in "${!INPUT_FILES[@]}"; do
   else
     STATUS=1
   fi
+  stop_loopback
 done
 exit "${STATUS}"

@@ -11,18 +11,28 @@
 #                               then fetch its segments from the network
 #     --m3u8-concat-ts          as --m3u8, but download each segment with curl
 #                               and join them
+#     --cookie NAME=VALUE       send this cookie (repeat for more) to the
+#                               site of the input URL and its subdomains
+#                               (www.google.com -> .google.com), Secure if
+#                               the URL is https, without expiry
+#     --cookies FILE            send the cookies of FILE (a Netscape
+#                               cookies.txt, as browser extensions export it)
+#                               to the hosts they belong to
 #     --format FMT  --referer URL  --no-reconnect  --start T  --end T
 #     --variable-frame-rate  --no-audio  --rotate 90|180|270  --crop W:H:X:Y
 #     --aspect R  --log-level LEVEL
 #
 # ffmpeg, which reads the untrusted data, runs in a sandbox (ffmpeg-sandbox):
 # it sees only the files it converts and the output directory. A local
-# playlist may name only http(s) URLs, so that it cannot pull local files
-# into the output.
+# playlist may name only http(s) URLs; ffmpeg gets it from a loopback server
+# (ffmpeg-loopback), so that it sends the user agent, referer and cookies
+# along to the segments. Cookies never appear on a command line, where every
+# user of the machine could read them.
 
 set -o pipefail
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 SANDBOX="${SCRIPT_DIR}/ffmpeg-sandbox"
+LOOPBACK="${SCRIPT_DIR}/ffmpeg-loopback"
 USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 MAX_PIXELS=$((16384 * 16384))  # refuse larger frames (memory bombs)
 EDITOR_COMMAND="${M3U8_EDITOR:-vim}"
@@ -34,6 +44,8 @@ INPUT_FILE=""
 N16=$(LC_ALL=C tr -dc '1-9' </dev/urandom | head -c16)
 OUTPUT_FILE="${N16}.mp4"
 REFERER=""
+COOKIES=""
+COOKIE_PAIRS=()
 M3U8="FALSE"
 M3U8_CONCAT_TS="FALSE"
 RECONNECT="TRUE"
@@ -59,6 +71,8 @@ while [ $# -gt 0 ]; do
     --input-file) need_argument "$@"; INPUT_FILE="$2"; shift 2 ;;
     --output-file) need_argument "$@"; OUTPUT_FILE="$2"; shift 2 ;;
     --referer) need_argument "$@"; REFERER="$2"; shift 2 ;;
+    --cookies) need_argument "$@"; COOKIES="$2"; shift 2 ;;
+    --cookie) need_argument "$@"; COOKIE_PAIRS+=("$2"); shift 2 ;;
     --m3u8) M3U8="TRUE"; shift ;;
     --m3u8-concat-ts) M3U8="TRUE"; M3U8_CONCAT_TS="TRUE"; shift ;;
     --no-reconnect) RECONNECT="FALSE"; shift ;;
@@ -83,6 +97,13 @@ fi
 if [ -n "${REFERER}" ] && ! [[ "${REFERER}" =~ ^https?:// ]]; then
   echo "--referer takes an http(s) URL" >&2
   exit 1
+fi
+if [ -n "${COOKIES}" ]; then
+  if [ ! -r "${COOKIES}" ]; then
+    echo "Cannot read the cookies file ${COOKIES}" >&2
+    exit 1
+  fi
+  COOKIES="$(readlink -f -- "${COOKIES}")"
 fi
 OUTPUT_FILE="$(readlink -f -- "${OUTPUT_FILE}")" || { echo "No directory for the output file" >&2; exit 1; }
 OUTPUT_DIR="$(dirname "${OUTPUT_FILE}")"
@@ -159,10 +180,77 @@ edit_playlist() {
   done
 }
 
+TEMP_PATHS=()
+cleanup() {
+  if declare -F stop_loopback >/dev/null; then
+    stop_loopback
+  fi
+  if [ ${#TEMP_PATHS[@]} -gt 0 ]; then
+    rm -rf -- "${TEMP_PATHS[@]}"
+  fi
+}
+trap cleanup EXIT
+
+# --cookie NAME=VALUE: write the cookies (with those of --cookies) into a
+# private temporary cookies.txt for the site of the input URL, or of the
+# first URL of a local playlist.
+if [ ${#COOKIE_PAIRS[@]} -gt 0 ]; then
+  COOKIE_URL="${INPUT_FILE}"
+  if ! is_url "${COOKIE_URL}"; then
+    COOKIE_URL="$(grep -m 1 -E '^https?://' "${INPUT_FILE}" 2>/dev/null)"
+  fi
+  if [ -z "${COOKIE_URL}" ]; then
+    echo "--cookie needs an http(s) --input-file, or a playlist with http(s) URLs, to know the site" >&2
+    exit 1
+  fi
+  COOKIE_DIR="$(mktemp -d)" || exit 1
+  TEMP_PATHS+=("${COOKIE_DIR}")
+  install -m 600 /dev/null "${COOKIE_DIR}/cookies.txt" || exit 1
+  (
+    echo "# Netscape HTTP Cookie File"
+    if [ -n "${COOKIES}" ]; then
+      cat -- "${COOKIES}"
+    fi
+    printf '%s\n' "${COOKIE_PAIRS[@]}" | "${SCRIPT_DIR}/ffmpeg-cookies" "${COOKIE_URL}"
+  ) >"${COOKIE_DIR}/cookies.txt" || exit 1
+  COOKIES="${COOKIE_DIR}/cookies.txt"
+fi
+
 CURL_OPT=(-fsSL --proto =http,https --proto-redir =http,https -A "${USER_AGENT}")
 if [ -n "${REFERER}" ]; then
   CURL_OPT+=(-e "${REFERER}")
 fi
+if [ -n "${COOKIES}" ]; then
+  # curl reads the file itself and sends each cookie only to its domain.
+  CURL_OPT+=(-b "${COOKIES}")
+fi
+
+# start_loopback --playlist FILE | --redirect URL: starts ffmpeg-loopback
+# (with the cookies) and sets LOOPBACK_URL to the URL to give ffmpeg. One at
+# a time; stop_loopback stops it.
+LOOPBACK_PID=""
+start_loopback() {
+  local -a loopback_opt=("$@")
+  if [ -n "${COOKIES}" ]; then
+    loopback_opt+=(--cookies "${COOKIES}")
+  fi
+  coproc LOOPBACK_SERVER { exec "${LOOPBACK}" "${loopback_opt[@]}"; }
+  LOOPBACK_PID="${LOOPBACK_SERVER_PID}"
+  LOOPBACK_URL=""
+  read -r -t 10 LOOPBACK_URL <&"${LOOPBACK_SERVER[0]}"
+  if [ -z "${LOOPBACK_URL}" ]; then
+    echo "Could not start ffmpeg-loopback" >&2
+    stop_loopback
+    return 1
+  fi
+}
+stop_loopback() {
+  if [ -n "${LOOPBACK_PID}" ]; then
+    kill "${LOOPBACK_PID}" 2>/dev/null
+    wait "${LOOPBACK_PID}" 2>/dev/null
+    LOOPBACK_PID=""
+  fi
+}
 
 # Downloads playlist URL $1 into file $2 as printable text, URIs made absolute.
 download_playlist() {
@@ -185,7 +273,13 @@ encode() {
     format="${FORMAT}"
     if is_url "${input}"; then
       sandbox_opt+=(--net)
-      input_opt+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}")
+      input_opt+=(-protocol_whitelist http,https,tcp,tls,crypto)
+      if [ -n "${COOKIES}" ]; then
+        # ffmpeg is redirected to the URL, with the cookies set on the way.
+        start_loopback --redirect "${input}" || return 1
+        input="${LOOPBACK_URL}"
+      fi
+      input_opt+=(-user_agent "${USER_AGENT}")
       if [ -n "${REFERER}" ]; then
         input_opt+=(-referer "${REFERER}")
       fi
@@ -199,15 +293,21 @@ encode() {
       esac
       case "${format}" in
         hls)
-          # A local playlist whose segments are on the network. The playlist
-          # is read through file:, so make sure it names nothing local.
+          # A local playlist whose segments are on the network. ffmpeg
+          # gets it from the loopback server: then it sends the user agent,
+          # referer and cookies to the segments, and needs no file: access.
           if ! check_playlist "${path}" >/dev/null; then
             echo "${input}: only http(s) URLs are allowed in a playlist; these lines are not:" >&2
             check_playlist "${path}" >&2
             return 1
           fi
-          sandbox_opt+=(--net --ro "${path}")
-          input_opt+=(-protocol_whitelist file,http,https,tcp,tls,crypto)
+          start_loopback --playlist "${path}" || return 1
+          path="${LOOPBACK_URL}"
+          sandbox_opt+=(--net)
+          input_opt+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}")
+          if [ -n "${REFERER}" ]; then
+            input_opt+=(-referer "${REFERER}")
+          fi
           input_opt+=(-seg_max_retry 12 -max_reload 1 -rw_timeout 3000000)
           ;;
         concat)
@@ -275,17 +375,12 @@ encode() {
   ffmpeg_opt+=(-max_muxing_queue_size 9999 -movflags +faststart "${output}")
 
   print_command ffmpeg-sandbox "${sandbox_opt[@]}" -- "${ffmpeg_opt[@]}"
-  "${SANDBOX}" "${sandbox_opt[@]}" -- "${ffmpeg_opt[@]}" || return 1
+  "${SANDBOX}" "${sandbox_opt[@]}" -- "${ffmpeg_opt[@]}"
+  local status=$?
+  stop_loopback
+  [ "${status}" -eq 0 ] || return 1
   chmod 600 "${output}"
 }
-
-TEMP_PATHS=()
-cleanup() {
-  if [ ${#TEMP_PATHS[@]} -gt 0 ]; then
-    rm -rf -- "${TEMP_PATHS[@]}"
-  fi
-}
-trap cleanup EXIT
 
 if [ "${M3U8}" = "TRUE" ]; then
   if ! is_url "${INPUT_FILE}"; then
@@ -345,6 +440,11 @@ if [ "${YT_DLP}" = "TRUE" ]; then
   YT_DLP_OPT+=(--print-to-file "%(format_id)s" "${TEMP_DIR}/format_id")
   if [ -n "${REFERER}" ]; then
     YT_DLP_OPT+=(--referer "${REFERER}")
+  fi
+  if [ -n "${COOKIES}" ]; then
+    # yt-dlp writes the cookies back to the file: give it a copy.
+    install -m 600 "${COOKIES}" "${TEMP_DIR}/cookies.txt"
+    YT_DLP_OPT+=(--cookies "${TEMP_DIR}/cookies.txt")
   fi
   print_command yt-dlp "${YT_DLP_OPT[@]}" -- "${INPUT_FILE}"
   yt-dlp "${YT_DLP_OPT[@]}" -- "${INPUT_FILE}" || exit 1
