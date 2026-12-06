@@ -41,14 +41,14 @@ url_host() {
   printf '%s\n' "${host,,}"
 }
 
-# start_log FILE: copies everything the script and the programs it runs
-# print (stdout and stderr) into FILE (0600), still showing it on the
-# terminal, so that error messages can be read afterwards. The editor gets
-# the terminal itself (TTY_OUT, TTY_ERR); stop_log flushes the copies.
+# start_log: copies everything the script and the programs it runs print
+# (stdout and stderr) into WORK_DIR/log, still showing it on the terminal,
+# so that error messages can be read afterwards. The editor gets the
+# terminal itself (TTY_OUT, TTY_ERR); stop_log flushes the copies.
 LOG_FILE=""
 LOG_PIDS=()
 start_log() {
-  LOG_FILE="$1"
+  LOG_FILE="${WORK_DIR}/log"
   (umask 077; printf '==== %s %s\n' "$(date '+%F %T')" "${0##*/}" >>"${LOG_FILE}") || exit 1
   # ffmpeg shows its progress only to a terminal; the sandbox asks for it.
   if [ -t 2 ]; then
@@ -68,29 +68,37 @@ stop_log() {
   fi
 }
 
-# Removes the temporary files, stops the loopback server and flushes the log
-# on exit.
+# On exit: stops the loopback server, flushes the log, prints it if the
+# script failed (so that the error is seen even if it scrolled away), and
+# removes WORK_DIR, log included, and the other temporary files.
 TEMP_PATHS=()
+WORK_DIR=""
 cleanup() {
+  local status=$?
   stop_loopback
+  stop_log
+  if [ "${status}" -ne 0 ] && [ -s "${LOG_FILE}" ]; then
+    echo "==== Failed (exit status ${status}); the log of this run:"
+    # Progress lines end with carriage returns: show the last of each run.
+    LC_ALL=C sed 's/.*\r\(.\)/\1/' -- "${LOG_FILE}"
+    echo "==== End of the log"
+  fi
+  if [ -n "${WORK_DIR}" ]; then
+    TEMP_PATHS+=("${WORK_DIR}")
+  fi
   if [ ${#TEMP_PATHS[@]} -gt 0 ]; then
     rm -rf -- "${TEMP_PATHS[@]}"
   fi
-  if [ -n "${LOG_FILE}" ]; then
-    echo "Log: ${LOG_FILE}" >&2
-  fi
-  stop_log
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 # make_work_dir DIR: makes WORK_DIR, a private (0700) directory in DIR for
-# the intermediate files; removed on exit. In DIR, so that the results are
-# moved into place without copying.
+# the intermediate files and the log; removed on exit. In
+# DIR, so that the results are moved into place without copying.
 make_work_dir() {
   WORK_DIR="$(mktemp -d "$1/.ffmpeg-work.XXXXXX")" || exit 1
-  TEMP_PATHS+=("${WORK_DIR}")
 }
 
 # publish SRC DEST: moves what the sandbox wrote (SRC) to DEST, if it is a

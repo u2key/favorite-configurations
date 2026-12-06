@@ -33,8 +33,9 @@
 #     --variable-frame-rate  --no-audio  --rotate 90|180|270  --crop W:H:X:Y
 #     --aspect R  --log-level LEVEL
 #
-# What it and the programs it runs print is also written to OUTPUT.log (the
-# output file name with .log), so that errors can be read afterwards.
+# What it and the programs it runs print is also written to a log in its
+# temporary directory (.ffmpeg-work.XXXXXX next to the output, removed on
+# exit); if it fails, the log is printed at the end.
 #
 # Safety:
 #   - ffmpeg, curl and yt-dlp, which read the untrusted data, run in a sandbox
@@ -131,8 +132,8 @@ ALLOW_HOSTS=()
 if is_url "${INPUT_FILE}"; then
   ALLOW_HOSTS+=("$(url_host "${INPUT_FILE}")")
 fi
-start_log "${OUTPUT_FILE%.*}.log"
 make_work_dir "${OUTPUT_DIR}"
+start_log
 
 # Makes the URIs of an m3u8 playlist (stdin) absolute against URL $1.
 resolve_playlist() {

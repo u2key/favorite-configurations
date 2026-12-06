@@ -23,8 +23,9 @@
 #     --referer URL  --pix-format FMT  --size WxH  --rotate 90|180|270
 #     --crop W:H:X:Y  --aspect R  --log-level LEVEL
 #
-# What it and ffmpeg print is also written to a log here (the output names
-# with .log), so that errors can be read afterwards.
+# What it and ffmpeg print is also written to a log in its temporary
+# directory (.ffmpeg-work.XXXXXX here, removed on exit); if it fails, the
+# log is printed at the end.
 #
 # ffmpeg, which reads the untrusted data, runs in a sandbox (ffmpeg-sandbox):
 # it sees only the file it converts and an empty directory to write into;
@@ -92,8 +93,8 @@ if [ -n "${COOKIES}" ]; then
   COOKIES="$(readlink -f -- "${COOKIES}")"
 fi
 OUTPUT_DIR="$(pwd -P)"
-start_log "${OUTPUT_DIR}/${N13}.log"
 make_work_dir "${OUTPUT_DIR}"
+start_log
 COOKIE_URLS=()
 for INPUT in "${INPUT_FILES[@]}"; do
   is_url "${INPUT}" && COOKIE_URLS+=("${INPUT}")
