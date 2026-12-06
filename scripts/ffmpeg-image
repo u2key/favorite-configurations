@@ -1,7 +1,28 @@
 #! /bin/bash
+# Downloads or converts images into JPEG (or PNG), re-encoding them so that
+# nothing of the original files but their pictures reaches the output: no
+# EXIF (GPS, camera, author), comments, ICC profile bytes or trailing data.
+# EXIF orientation is applied to the picture before it is dropped.
+#
+#   ffmpeg-image --input-file URL|FILE [--input-file ...] [options]
+#   ffmpeg-image --list [options] <FILE_OF_URLS
+#     --png                     lossless PNG (keeps transparency) instead of
+#                               4:4:4 JPEG at the highest quality
+#     --keep-icc                keep the ICC color profile (copied as it is;
+#                               without it wide-gamut pictures, such as
+#                               Display P3 photos, look a little duller)
+#     --referer URL  --pix-format FMT  --size WxH  --rotate 90|180|270
+#     --crop W:H:X:Y  --aspect R  --log-level LEVEL
+#
+# ffmpeg, which reads the untrusted data, runs in a sandbox (ffmpeg-sandbox):
+# it sees only the file it converts and this directory.
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+SANDBOX="${SCRIPT_DIR}/ffmpeg-sandbox"
+USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+MAX_PIXELS=$((16384 * 16384))  # refuse larger pictures (memory bombs)
 
 LOG_LEVEL="warning"
-LIST="FALSE"
 INPUT_FILES=()
 REFERER=""
 PIX_FORMAT=""
@@ -9,80 +30,126 @@ ROTATE="0"
 SIZE=""
 CROP=""
 ASPECT=""
-N13=$(cat /dev/urandom | tr -dc '1-9' | head -c13)
+PNG="FALSE"
+KEEP_ICC="FALSE"
+N13=$(LC_ALL=C tr -dc '1-9' </dev/urandom | head -c13)
 
-while getopts ":-:" OPT; do
-  OPT="-${OPT}${OPTARG}"
-  OPTARG="${!OPTIND}"
-  if [ "${OPT}" = "--log-level" ]; then
-    LOG_LEVEL="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--list" ]; then
-    while read INPUT_FILE; do
-      if [ ! "${INPUT_FILE}" = "" ]; then
-        INPUT_FILES+=("${INPUT_FILE}")
-      fi
-    done
-  elif [ "${OPT}" = "--input-file" ]; then
-    INPUT_FILES+=("${OPTARG}")
-    shift
-  elif [ "${OPT}" = "--referer" ]; then
-    REFERER="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--pix-format" ]; then
-    PIX_FORMAT="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--rotate" ]; then
-    ROTATE="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--size" ]; then
-    SIZE="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--crop" ]; then
-    CROP="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--aspect" ]; then
-    ASPECT="${OPTARG}"
-    shift
-  else
-    echo "Undefined option: ${OPT} ${OPTARG}"
+need_argument() {
+  if [ $# -lt 2 ] || [ -z "$2" ]; then
+    echo "Option $1 needs a value" >&2
     exit 1
   fi
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --log-level) need_argument "$@"; LOG_LEVEL="$2"; shift 2 ;;
+    --list)
+      while read -r INPUT_FILE; do
+        if [ -n "${INPUT_FILE}" ]; then
+          INPUT_FILES+=("${INPUT_FILE}")
+        fi
+      done
+      shift
+      ;;
+    --input-file) need_argument "$@"; INPUT_FILES+=("$2"); shift 2 ;;
+    --referer) need_argument "$@"; REFERER="$2"; shift 2 ;;
+    --pix-format) need_argument "$@"; PIX_FORMAT="$2"; shift 2 ;;
+    --rotate) need_argument "$@"; ROTATE="$2"; shift 2 ;;
+    --size) need_argument "$@"; SIZE="$2"; shift 2 ;;
+    --crop) need_argument "$@"; CROP="$2"; shift 2 ;;
+    --aspect) need_argument "$@"; ASPECT="$2"; shift 2 ;;
+    --png) PNG="TRUE"; shift ;;
+    --keep-icc) KEEP_ICC="TRUE"; shift ;;
+    *) echo "Undefined option: $1" >&2; exit 1 ;;
+  esac
 done
+case "${ROTATE}" in
+  0|90|180|270) ;;
+  *) echo "--rotate takes 90, 180 or 270" >&2; exit 1 ;;
+esac
+if [ -n "${REFERER}" ] && ! [[ "${REFERER}" =~ ^https?:// ]]; then
+  echo "--referer takes an http(s) URL" >&2
+  exit 1
+fi
 
-FFMPEG_INPUT_OPT="-loglevel ${LOG_LEVEL} -err_detect ignore_err"
-FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -fflags +discardcorrupt"
-FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -protocol_whitelist crypto,data,file,http,https,tcp,tls"
-FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -analyzeduration 50M -probesize 50M"
-if [ ! "${REFERER}" = "" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -referer ${REFERER}"
+# Prints a command, quoted so that it can be pasted back into a shell.
+print_command() {
+  printf '%q ' "$@"
+  echo
+}
+
+# Filters: drop the ICC profile, rotate, crop, then the output format.
+VF=""
+if [ "${KEEP_ICC}" = "FALSE" ]; then
+  VF="sidedata=mode=delete:type=ICC_PROFILE,"
 fi
-if [ ! "${PIX_FORMAT}" = "" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -pix_fmt ${PIX_FORMAT}"
+case "${ROTATE}" in
+  90) VF="${VF}transpose=1," ;;
+  180) VF="${VF}hflip,vflip," ;;
+  270) VF="${VF}transpose=2," ;;
+esac
+if [ -n "${CROP}" ]; then
+  VF="${VF}crop=${CROP},"
 fi
-if [ ! "${SIZE}" = "" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -s ${SIZE}"
+if [ "${PNG}" = "TRUE" ]; then
+  EXTENSION="png"
+  VF="${VF%,}"
+  VF="${VF:-null}"
+  CODEC_OPT=(-c:v png)
+else
+  # Full-range 4:4:4 (no chroma subsampling) at the finest quantizer.
+  EXTENSION="jpg"
+  VF="${VF}format=yuv444p,scale=out_range=full"
+  CODEC_OPT=(-c:v mjpeg -qmin 1 -q:v 1 -color_range pc)
 fi
-FFMPEG_OUTPUT_OPT="-q:v 1 -map_chapters -1 -map_metadata -1"
-if [ "${ROTATE}" != "" ] && [ "$ROTATE" != "0" ]; then
-  if [ "${ROTATE}" = "90" ]; then
-    FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -vf transpose=1"
-  elif [ "${ROTATE}" = "180" ]; then
-    FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -vf hflip,vflip"
-  elif [ "${ROTATE}" = "270" ]; then
-    FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -vf transpose=2"
+
+OUTPUT_DIR="$(pwd -P)"
+STATUS=0
+for INDEX in "${!INPUT_FILES[@]}"; do
+  INPUT="${INPUT_FILES[${INDEX}]}"
+  OUTPUT="${OUTPUT_DIR}/${N13}$(printf "%03d" "${INDEX}").${EXTENSION}"
+  SANDBOX_OPT=(--rw "${OUTPUT_DIR}")
+  FFMPEG_OPT=(-nostdin -hide_banner -loglevel "${LOG_LEVEL}" -n)
+  FFMPEG_OPT+=(-err_detect ignore_err -fflags +discardcorrupt -max_pixels "${MAX_PIXELS}")
+  FFMPEG_OPT+=(-analyzeduration 50M -probesize 50M)
+  if [[ "${INPUT}" =~ ^https?:// ]]; then
+    SANDBOX_OPT+=(--net)
+    FFMPEG_OPT+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}")
+    if [ -n "${REFERER}" ]; then
+      FFMPEG_OPT+=(-referer "${REFERER}")
+    fi
+  elif [[ "${INPUT}" =~ ^data: ]]; then
+    FFMPEG_OPT+=(-protocol_whitelist data)
+  elif [ -f "${INPUT}" ]; then
+    INPUT="$(readlink -f -- "${INPUT}")"
+    SANDBOX_OPT+=(--ro "${INPUT}")
+    FFMPEG_OPT+=(-protocol_whitelist file)
+  else
+    echo "Neither an http(s) or data: URL nor a file: ${INPUT}" >&2
+    STATUS=1
+    continue
   fi
-fi
-if [ "${CROP}" != "" ]; then
-  FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -vf crop=${CROP}"
-fi
-if [ "${ASPECT}" != "" ]; then
-  FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -aspect ${ASPECT}"
-fi
-for a in "${!INPUT_FILES[@]}"; do
-  a3=$(printf "%03d" $a)
-  echo "ffmpeg ${FFMPEG_INPUT_OPT} -i \"${INPUT_FILES[$a]}\" ${FFMPEG_OUTPUT_OPT} ${N13}${a3}.jpg"
-  bash -c "ffmpeg ${FFMPEG_INPUT_OPT} -i \"${INPUT_FILES[$a]}\" ${FFMPEG_OUTPUT_OPT} ${N13}${a3}.jpg"
-  echo "chmod 600 ${N13}${a3}.jpg"
-  chmod 600 ${N13}${a3}.jpg
+  if [ -n "${PIX_FORMAT}" ]; then
+    FFMPEG_OPT+=(-pix_fmt "${PIX_FORMAT}")
+  fi
+  if [ -n "${SIZE}" ]; then
+    FFMPEG_OPT+=(-s "${SIZE}")
+  fi
+  FFMPEG_OPT+=(-i "${INPUT}")
+  # The first picture only: no metadata, chapters or other streams.
+  FFMPEG_OPT+=(-map 0:v:0 -frames:v 1 -update 1 -map_metadata -1 -map_chapters -1)
+  FFMPEG_OPT+=(-fflags +bitexact -flags:v +bitexact)
+  FFMPEG_OPT+=(-vf "${VF}" "${CODEC_OPT[@]}")
+  if [ -n "${ASPECT}" ]; then
+    FFMPEG_OPT+=(-aspect "${ASPECT}")
+  fi
+  FFMPEG_OPT+=("${OUTPUT}")
+
+  print_command ffmpeg-sandbox "${SANDBOX_OPT[@]}" -- "${FFMPEG_OPT[@]}"
+  if "${SANDBOX}" "${SANDBOX_OPT[@]}" -- "${FFMPEG_OPT[@]}"; then
+    chmod 600 "${OUTPUT}"
+  else
+    STATUS=1
+  fi
 done
+exit "${STATUS}"

@@ -1,0 +1,71 @@
+#! /bin/bash
+# Runs ffmpeg in a bubblewrap sandbox, so that an exploit of one of its
+# demuxers or decoders by a crafted download sees only what it is given:
+# system libraries, the directories of --rw (read-write) and the files or
+# directories of --ro (read-only); no home directory, no other files, no
+# network unless --net.
+#
+#   ffmpeg-sandbox [--net] [--rw DIR]... [--ro PATH]... -- FFMPEG_ARGUMENTS...
+#
+# ffmpeg runs in the first --rw directory: give the other paths absolute.
+# Without bwrap it refuses to run, unless FFMPEG_SANDBOX=off is set.
+
+NET="FALSE"
+RW_PATHS=()
+RO_PATHS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --net) NET="TRUE"; shift ;;
+    --rw) RW_PATHS+=("$(readlink -f -- "$2")"); shift 2 ;;
+    --ro) RO_PATHS+=("$(readlink -f -- "$2")"); shift 2 ;;
+    --) shift; break ;;
+    *) echo "ffmpeg-sandbox: undefined option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ "${FFMPEG_SANDBOX}" = "off" ]; then
+  echo "ffmpeg-sandbox: FFMPEG_SANDBOX=off, running ffmpeg without a sandbox" >&2
+  exec ffmpeg "$@"
+fi
+if ! command -v bwrap >/dev/null 2>&1; then
+  echo "ffmpeg-sandbox: bwrap (bubblewrap) is not installed; install it, or set FFMPEG_SANDBOX=off to run ffmpeg unconfined" >&2
+  exit 1
+fi
+
+BWRAP_OPT=(
+  --ro-bind /usr /usr
+  --symlink usr/bin /bin --symlink usr/sbin /sbin
+  --symlink usr/lib /lib --symlink usr/lib64 /lib64
+  --proc /proc --dev /dev --tmpfs /tmp
+  --unshare-all --die-with-parent --new-session --cap-drop ALL
+  --clearenv --setenv PATH /usr/bin --setenv HOME /tmp --setenv LANG C.UTF-8
+)
+# Dynamic linker, TLS certificates, fonts and time zone.
+for ETC in /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives \
+           /etc/ssl /etc/ca-certificates /etc/pki /etc/crypto-policies /etc/gnutls \
+           /etc/fonts /etc/localtime; do
+  [ -e "${ETC}" ] && BWRAP_OPT+=(--ro-bind "${ETC}" "${ETC}")
+done
+# CPU and NUMA layout, for the thread pools of the encoders (x265).
+for SYS in /sys/devices/system/cpu /sys/devices/system/node; do
+  [ -e "${SYS}" ] && BWRAP_OPT+=(--ro-bind "${SYS}" "${SYS}")
+done
+if [ "${NET}" = "TRUE" ]; then
+  BWRAP_OPT+=(--share-net)
+  for ETC in /etc/hosts /etc/host.conf /etc/nsswitch.conf /etc/gai.conf; do
+    [ -e "${ETC}" ] && BWRAP_OPT+=(--ro-bind "${ETC}" "${ETC}")
+  done
+  # /etc/resolv.conf is often a link into /run.
+  [ -e /etc/resolv.conf ] && BWRAP_OPT+=(--ro-bind "$(readlink -f /etc/resolv.conf)" /etc/resolv.conf)
+fi
+# Read-write directories first, read-only paths on top of them.
+for P in "${RW_PATHS[@]}"; do
+  BWRAP_OPT+=(--bind "${P}" "${P}")
+done
+for P in "${RO_PATHS[@]}"; do
+  BWRAP_OPT+=(--ro-bind "${P}" "${P}")
+done
+# Relative paths of the arguments are taken from the first --rw directory.
+BWRAP_OPT+=(--chdir "${RW_PATHS[0]:-/tmp}")
+
+exec bwrap "${BWRAP_OPT[@]}" /usr/bin/ffmpeg "$@"

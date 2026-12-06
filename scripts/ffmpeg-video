@@ -1,194 +1,372 @@
 #! /bin/bash
+# Downloads or converts a video into an H.265/AAC mp4, re-encoding it so that
+# nothing of the original file but its picture and sound reaches the output:
+# no metadata, chapters, subtitles, attachments, extra streams or data a
+# player could trip on.
+#
+#   ffmpeg-video --input-file URL|FILE [options]
+#     --output-file FILE        (default: a random name .mp4 here)
+#     --yt-dlp                  download with yt-dlp, then convert
+#     --m3u8                    download the playlist URL here, edit it in vim,
+#                               then fetch its segments from the network
+#     --m3u8-concat-ts          as --m3u8, but download each segment with curl
+#                               and join them
+#     --format FMT  --referer URL  --no-reconnect  --start T  --end T
+#     --variable-frame-rate  --no-audio  --rotate 90|180|270  --crop W:H:X:Y
+#     --aspect R  --log-level LEVEL
+#
+# ffmpeg, which reads the untrusted data, runs in a sandbox (ffmpeg-sandbox):
+# it sees only the files it converts and the output directory. A local
+# playlist may name only http(s) URLs, so that it cannot pull local files
+# into the output.
+
+set -o pipefail
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+SANDBOX="${SCRIPT_DIR}/ffmpeg-sandbox"
+USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+MAX_PIXELS=$((16384 * 16384))  # refuse larger frames (memory bombs)
+EDITOR_COMMAND="${M3U8_EDITOR:-vim}"
 
 LOG_LEVEL="warning"
 YT_DLP="FALSE"
 FORMAT=""
 INPUT_FILE=""
-N16=$(cat /dev/urandom | tr -dc '1-9' | head -c16)
-N12=$(cat /dev/urandom | tr -dc '1-9' | head -c12)
+N16=$(LC_ALL=C tr -dc '1-9' </dev/urandom | head -c16)
 OUTPUT_FILE="${N16}.mp4"
 REFERER=""
-M3U8=FALSE
-M3U8_CONCAT_TS=FALSE
-DOWNLOAD_INDEX=0
-RECONNECT=TRUE
+M3U8="FALSE"
+M3U8_CONCAT_TS="FALSE"
+RECONNECT="TRUE"
 START_TIME=""
 END_TIME=""
-VARIABLE_FRAME_RATE=FALSE
-AUDIO=TRUE
+VARIABLE_FRAME_RATE="FALSE"
+AUDIO="TRUE"
 ROTATE="0"
 CROP=""
 ASPECT=""
 
-while getopts ":-:" OPT; do
-  OPT="-${OPT}${OPTARG}"
-  OPTARG="${!OPTIND}"
-  if [ "${OPT}" = "--log-level" ]; then
-    LOG_LEVEL="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--yt-dlp" ]; then
-    YT_DLP="TRUE"
-  elif [ "${OPT}" = "--format" ]; then
-    FORMAT="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--input-file" ]; then
-    INPUT_FILE="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--output-file" ]; then
-    OUTPUT_FILE="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--referer" ]; then
-    REFERER="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--m3u8" ]; then
-    M3U8="TRUE"
-  elif [ "${OPT}" = "--m3u8-concat-ts" ]; then
-    M3U8="TRUE"
-    M3U8_CONCAT_TS="TRUE"
-  elif [ "${OPT}" = "--no-reconnect" ]; then
-    RECONNECT="FALSE"
-  elif [ "${OPT}" = "--start" ]; then
-    START_TIME="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--end" ]; then
-    END_TIME="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--variable-frame-rate" ]; then
-    VARIABLE_FRAME_RATE=TRUE
-  elif [ "${OPT}" = "--no-audio" ]; then
-    AUDIO="FALSE"
-  elif [ "${OPT}" = "--rotate" ]; then
-    ROTATE="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--crop" ]; then
-    CROP="${OPTARG}"
-    shift
-  elif [ "${OPT}" = "--aspect" ]; then
-    ASPECT="${OPTARG}"
-    shift
-  else
-    echo "Undefined option: ${OPT} ${OPTARG}"
+need_argument() {
+  if [ $# -lt 2 ] || [ -z "$2" ]; then
+    echo "Option $1 needs a value" >&2
     exit 1
   fi
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --log-level) need_argument "$@"; LOG_LEVEL="$2"; shift 2 ;;
+    --yt-dlp) YT_DLP="TRUE"; shift ;;
+    --format) need_argument "$@"; FORMAT="$2"; shift 2 ;;
+    --input-file) need_argument "$@"; INPUT_FILE="$2"; shift 2 ;;
+    --output-file) need_argument "$@"; OUTPUT_FILE="$2"; shift 2 ;;
+    --referer) need_argument "$@"; REFERER="$2"; shift 2 ;;
+    --m3u8) M3U8="TRUE"; shift ;;
+    --m3u8-concat-ts) M3U8="TRUE"; M3U8_CONCAT_TS="TRUE"; shift ;;
+    --no-reconnect) RECONNECT="FALSE"; shift ;;
+    --start) need_argument "$@"; START_TIME="$2"; shift 2 ;;
+    --end) need_argument "$@"; END_TIME="$2"; shift 2 ;;
+    --variable-frame-rate) VARIABLE_FRAME_RATE="TRUE"; shift ;;
+    --no-audio) AUDIO="FALSE"; shift ;;
+    --rotate) need_argument "$@"; ROTATE="$2"; shift 2 ;;
+    --crop) need_argument "$@"; CROP="$2"; shift 2 ;;
+    --aspect) need_argument "$@"; ASPECT="$2"; shift 2 ;;
+    *) echo "Undefined option: $1" >&2; exit 1 ;;
+  esac
 done
+case "${ROTATE}" in
+  0|90|180|270) ;;
+  *) echo "--rotate takes 90, 180 or 270" >&2; exit 1 ;;
+esac
+if [ -z "${INPUT_FILE}" ]; then
+  echo "Give --input-file URL|FILE" >&2
+  exit 1
+fi
+if [ -n "${REFERER}" ] && ! [[ "${REFERER}" =~ ^https?:// ]]; then
+  echo "--referer takes an http(s) URL" >&2
+  exit 1
+fi
+OUTPUT_FILE="$(readlink -f -- "${OUTPUT_FILE}")" || { echo "No directory for the output file" >&2; exit 1; }
+OUTPUT_DIR="$(dirname "${OUTPUT_FILE}")"
+
+# Prints a command, quoted so that it can be pasted back into a shell.
+print_command() {
+  printf '%q ' "$@"
+  echo
+}
+
+is_url() {
+  [[ "$1" =~ ^https?:// ]]
+}
+
+# Makes the URIs of an m3u8 playlist (stdin) absolute against URL $1.
+resolve_playlist() {
+  BASE_URL="$1" LC_ALL=C awk '
+    function resolve(u) {
+      sub(/^[ \t]+/, "", u); sub(/[ \t]+$/, "", u)
+      if (u ~ /^[A-Za-z][A-Za-z0-9+.-]*:/) return u
+      if (u ~ /^\/\//) return scheme ":" u
+      if (u ~ /^\//) return origin u
+      return dir u
+    }
+    BEGIN {
+      base = ENVIRON["BASE_URL"]; sub(/[?#].*$/, "", base)
+      match(base, /^[A-Za-z][A-Za-z0-9+.-]*:/); scheme = substr(base, 1, RLENGTH - 1)
+      match(base, /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\/]*/); origin = substr(base, 1, RLENGTH)
+      dir = base
+      if (length(dir) == length(origin)) dir = dir "/"; else sub(/[^\/]*$/, "", dir)
+    }
+    { sub(/\r$/, "") }
+    /^#/ {
+      line = $0; out = ""
+      while (match(line, /URI="[^"]*"/)) {
+        out = out substr(line, 1, RSTART - 1) "URI=\"" resolve(substr(line, RSTART + 5, RLENGTH - 6)) "\""
+        line = substr(line, RSTART + RLENGTH)
+      }
+      print out line; next
+    }
+    /^[ \t]*$/ { print ""; next }
+    { print resolve($0) }'
+}
+
+# Succeeds if every URI of the playlist or list $1 is an http(s) URL;
+# otherwise prints the lines that are not.
+check_playlist() {
+  LC_ALL=C awk '
+    { sub(/\r$/, "") }
+    /^#/ {
+      line = $0
+      while (match(line, /URI="[^"]*"/)) {
+        if (substr(line, RSTART + 5, RLENGTH - 6) !~ /^https?:\/\/[^[:space:]]+$/) { bad = 1; print "  line " NR ": " $0 }
+        line = substr(line, RSTART + RLENGTH)
+      }
+      next
+    }
+    /^[ \t]*$/ { next }
+    $0 !~ /^https?:\/\/[^[:space:]]+$/ { bad = 1; print "  line " NR ": " $0 }
+    END { exit bad }' "$1"
+}
+
+# Opens $1 in the editor until check_playlist accepts it; fails if the user
+# gives up.
+edit_playlist() {
+  local answer
+  while true; do
+    "${EDITOR_COMMAND}" "$1"
+    check_playlist "$1" >/dev/null && return 0
+    echo "Only http(s) URLs are allowed in $1; these lines are not:" >&2
+    check_playlist "$1" >&2
+    read -r -p "Edit again? [Y/n] " answer
+    case "${answer}" in [nN]*) return 1 ;; esac
+  done
+}
+
+CURL_OPT=(-fsSL --proto =http,https --proto-redir =http,https -A "${USER_AGENT}")
+if [ -n "${REFERER}" ]; then
+  CURL_OPT+=(-e "${REFERER}")
+fi
+
+# Downloads playlist URL $1 into file $2 as printable text, URIs made absolute.
+download_playlist() {
+  print_command curl "${CURL_OPT[@]}" --max-filesize 16M "$1"
+  curl "${CURL_OPT[@]}" --max-filesize 16M "$1" \
+    | LC_ALL=C tr -cd '\11\12\15\40-\176' | resolve_playlist "$1" >"$2"
+}
+
+# encode OUTPUT INPUT [SOUND_INPUT]: converts INPUT (with the sound of
+# SOUND_INPUT, if given) into OUTPUT in the sandbox.
+encode() {
+  local output="$1"
+  shift
+  local -a sandbox_opt=(--rw "$(dirname "${output}")")
+  local -a ffmpeg_opt=(-nostdin -hide_banner -loglevel "${LOG_LEVEL}" -n)
+  local -a input_opt
+  local input path format vf
+  for input in "$@"; do
+    input_opt=(-err_detect ignore_err -fflags +discardcorrupt -max_pixels "${MAX_PIXELS}")
+    format="${FORMAT}"
+    if is_url "${input}"; then
+      sandbox_opt+=(--net)
+      input_opt+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}")
+      if [ -n "${REFERER}" ]; then
+        input_opt+=(-referer "${REFERER}")
+      fi
+      if [ "${RECONNECT}" = "TRUE" ]; then
+        input_opt+=(-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 12 -multiple_requests 1)
+      fi
+    elif [ -f "${input}" ]; then
+      path="$(readlink -f -- "${input}")"
+      case "${path,,}" in
+        *.m3u8|*.m3u) [ -z "${format}" ] && format="hls" ;;
+      esac
+      case "${format}" in
+        hls)
+          # A local playlist whose segments are on the network. The playlist
+          # is read through file:, so make sure it names nothing local.
+          if ! check_playlist "${path}" >/dev/null; then
+            echo "${input}: only http(s) URLs are allowed in a playlist; these lines are not:" >&2
+            check_playlist "${path}" >&2
+            return 1
+          fi
+          sandbox_opt+=(--net --ro "${path}")
+          input_opt+=(-protocol_whitelist file,http,https,tcp,tls,crypto)
+          input_opt+=(-seg_max_retry 12 -max_reload 1 -rw_timeout 3000000)
+          ;;
+        concat)
+          # The files of a concat list are read relative to the list.
+          sandbox_opt+=(--ro "$(dirname "${path}")")
+          input_opt+=(-protocol_whitelist file -safe 1)
+          ;;
+        *)
+          sandbox_opt+=(--ro "${path}")
+          input_opt+=(-protocol_whitelist file)
+          ;;
+      esac
+      input="${path}"
+    else
+      echo "Neither an http(s) URL nor a file: ${input}" >&2
+      return 1
+    fi
+    if [ -n "${START_TIME}" ]; then
+      input_opt+=(-ss "${START_TIME}")
+    fi
+    if [ -n "${END_TIME}" ]; then
+      input_opt+=(-to "${END_TIME}")
+    fi
+    if [ -n "${format}" ]; then
+      input_opt+=(-f "${format}")
+    fi
+    ffmpeg_opt+=("${input_opt[@]}" -i "${input}")
+  done
+
+  ffmpeg_opt+=(-map 0:v:0)
+  if [ "${AUDIO}" = "TRUE" ]; then
+    if [ $# -ge 2 ]; then
+      ffmpeg_opt+=(-map "1:a:0?")
+    else
+      ffmpeg_opt+=(-map "0:a:0?")
+    fi
+  fi
+  # Picture and sound only: no metadata, chapters, subtitles or data.
+  ffmpeg_opt+=(-map_metadata -1 -map_chapters -1 -sn -dn)
+  ffmpeg_opt+=(-fflags +bitexact -flags:v +bitexact -flags:a +bitexact)
+
+  vf=""
+  case "${ROTATE}" in
+    90) vf="transpose=1," ;;
+    180) vf="hflip,vflip," ;;
+    270) vf="transpose=2," ;;
+  esac
+  if [ -n "${CROP}" ]; then
+    vf="${vf}crop=${CROP},"
+  fi
+  # 4:2:0 needs even sizes.
+  vf="${vf}scale=trunc(iw/2)*2:trunc(ih/2)*2"
+  ffmpeg_opt+=(-vf "${vf}")
+  if [ -n "${ASPECT}" ]; then
+    ffmpeg_opt+=(-aspect "${ASPECT}")
+  fi
+  # info=0: no x265 version and settings in the stream.
+  ffmpeg_opt+=(-c:v libx265 -preset slow -crf 18 -pix_fmt yuv420p -x265-params info=0:log-level=error -tag:v hvc1)
+  if [ "${VARIABLE_FRAME_RATE}" = "TRUE" ]; then
+    ffmpeg_opt+=(-fps_mode vfr)
+  fi
+  if [ "${AUDIO}" = "TRUE" ]; then
+    ffmpeg_opt+=(-c:a aac -aac_coder twoloop -b:a 256k -ac 2 -ar 48000)
+  fi
+  ffmpeg_opt+=(-max_muxing_queue_size 9999 -movflags +faststart "${output}")
+
+  print_command ffmpeg-sandbox "${sandbox_opt[@]}" -- "${ffmpeg_opt[@]}"
+  "${SANDBOX}" "${sandbox_opt[@]}" -- "${ffmpeg_opt[@]}" || return 1
+  chmod 600 "${output}"
+}
+
+TEMP_PATHS=()
+cleanup() {
+  if [ ${#TEMP_PATHS[@]} -gt 0 ]; then
+    rm -rf -- "${TEMP_PATHS[@]}"
+  fi
+}
+trap cleanup EXIT
 
 if [ "${M3U8}" = "TRUE" ]; then
-  INPUT_FILE_DIR="$(dirname ${INPUT_FILE})/"
-  DOWNLOAD_INDEX=$(ls download*.m3u8 2>/dev/null | wc -l)
-  CURL_HEADER="-A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36'"
-  if [ ! "${REFERER}" = "" ]; then
-    CURL_HEADER="${CURL_HEADER} -H 'Referer: ${REFERER}'"
+  if ! is_url "${INPUT_FILE}"; then
+    echo "--m3u8 takes the http(s) URL of a playlist" >&2
+    exit 1
   fi
-  echo "curl ${CURL_HEADER} \"${INPUT_FILE}\" | strings > download${DOWNLOAD_INDEX}.m3u8"
-  curl ${CURL_HEADER} "${INPUT_FILE}" | strings > download${DOWNLOAD_INDEX}.m3u8
+  DOWNLOAD_INDEX=0
+  while [ -e "download${DOWNLOAD_INDEX}.m3u8" ] || [ -e "download${DOWNLOAD_INDEX}.list" ] || [ -e "_temp${DOWNLOAD_INDEX}" ]; do
+    DOWNLOAD_INDEX=$((DOWNLOAD_INDEX + 1))
+  done
+  PLAYLIST="$(pwd -P)/download${DOWNLOAD_INDEX}.m3u8"
+  TEMP_PATHS+=("${PLAYLIST}")
+  download_playlist "${INPUT_FILE}" "${PLAYLIST}" || { echo "Could not download the playlist" >&2; exit 1; }
+
   if [ "${M3U8_CONCAT_TS}" = "FALSE" ]; then
-    cat download${DOWNLOAD_INDEX}.m3u8 | sed -r "s/^(()|(#.*)|(https?:\/\/.*))$/\1/;t;s/^/${INPUT_FILE_DIR//\//\\/}/" > download${DOWNLOAD_INDEX}.temp.m3u8
-    mv -v download${DOWNLOAD_INDEX}.temp.m3u8 download${DOWNLOAD_INDEX}.m3u8
-    vim download${DOWNLOAD_INDEX}.m3u8
-    echo "ffmpeg-video --input-file download${DOWNLOAD_INDEX}.m3u8 --no-reconnect"
-    ffmpeg-video --input-file download${DOWNLOAD_INDEX}.m3u8 --no-reconnect
-    rm -rfv download${DOWNLOAD_INDEX}.m3u8
+    # Look at the downloaded playlist, then let ffmpeg fetch its segments.
+    edit_playlist "${PLAYLIST}" || exit 1
+    FORMAT="hls"
+    encode "${OUTPUT_FILE}" "${PLAYLIST}"
     exit
   fi
-  cat download${DOWNLOAD_INDEX}.m3u8 | sed -r "s/^(()|(#.*)|(https?:\/\/.*))$/\1/;t;s/^/${INPUT_FILE_DIR//\//\\/}/" | grep -v \# > download${DOWNLOAD_INDEX}.list
-  vim download${DOWNLOAD_INDEX}.list
-  INPUT_FILES=()
-  while read INPUT_FILE; do
-    if [ ! "${INPUT_FILE}" = "" ]; then
-      INPUT_FILES+=("${INPUT_FILE}")
-    fi
-  done < download${DOWNLOAD_INDEX}.list
-  mkdir -p _temp${DOWNLOAD_INDEX}
-  cd _temp${DOWNLOAD_INDEX}
-  CONCAT_FILE="concat.list"
-  for a in "${!INPUT_FILES[@]}"; do
-    INPUT_FILE=${INPUT_FILES[$a]}
-    OUTPUT_FILE=$(printf "${N12}%04d.mp4" ${a})
-    echo "ffmpeg-video --format mpegts --input-file ${INPUT_FILE} --output-file ${OUTPUT_FILE}"
-    ffmpeg-video --format mpegts --input-file ${INPUT_FILE} --output-file ${OUTPUT_FILE}
-    echo "file '${OUTPUT_FILE}'" >> ${CONCAT_FILE}
-  done
-  OUTPUT_FILE="${N16}.mp4"
-  echo "ffmpeg-video --input-file ${CONCAT_FILE} --output-file ../${OUTPUT_FILE} --format concat --no-reconnect"
-  ffmpeg-video --input-file ${CONCAT_FILE} --output-file ../${OUTPUT_FILE} --format concat --no-reconnect
-  cd ..
-  rm -rfv download${DOWNLOAD_INDEX}.m3u8 download${DOWNLOAD_INDEX}.list _temp${DOWNLOAD_INDEX}
+
+  # Download each segment as it is (curl, no parsing), then join and encode
+  # them once.
+  LIST="$(pwd -P)/download${DOWNLOAD_INDEX}.list"
+  TEMP_DIR="$(pwd -P)/_temp${DOWNLOAD_INDEX}"
+  TEMP_PATHS+=("${LIST}" "${TEMP_DIR}")
+  grep -v '^#' "${PLAYLIST}" | grep -v '^[[:space:]]*$' >"${LIST}"
+  edit_playlist "${LIST}" || exit 1
+  mkdir -p "${TEMP_DIR}"
+  INDEX=0
+  while read -r SEGMENT_URL; do
+    [ -z "${SEGMENT_URL}" ] && continue
+    SEGMENT_FILE="$(printf "%05d.ts" "${INDEX}")"
+    print_command curl "${CURL_OPT[@]}" --retry 12 -o "${TEMP_DIR}/${SEGMENT_FILE}" "${SEGMENT_URL}"
+    curl "${CURL_OPT[@]}" --retry 12 -o "${TEMP_DIR}/${SEGMENT_FILE}" "${SEGMENT_URL}" </dev/null \
+      || { echo "Could not download ${SEGMENT_URL}" >&2; exit 1; }
+    echo "file '${SEGMENT_FILE}'" >>"${TEMP_DIR}/concat.list"
+    INDEX=$((INDEX + 1))
+  done <"${LIST}"
+  FORMAT="concat"
+  encode "${OUTPUT_FILE}" "${TEMP_DIR}/concat.list"
   exit
 fi
 
-FFMPEG_INPUT_OPT="-loglevel ${LOG_LEVEL} -err_detect ignore_err"
-FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -fflags +discardcorrupt"
-FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -protocol_whitelist crypto,data,file,http,https,tcp,tls"
-if [ ! "${REFERER}" = "" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -referer ${REFERER}"
-fi
-if [ "${RECONNECT}" = "TRUE" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -user_agent \"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36\""
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 12"
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -multiple_requests 1"
-fi
-if [ "${M3U8}" = "TRUE" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -seg_max_retry 12 -max_reload 1 -rw_timeout 3000000"
-fi
-if [ "${START_TIME}" != "" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -ss ${START_TIME}"
-fi
-if [ "${END_TIME}" != "" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -to ${END_TIME}"
-fi
-if [ "${FORMAT}" != "" ]; then
-  FFMPEG_INPUT_OPT="${FFMPEG_INPUT_OPT} -f ${FORMAT}"
-fi
-FFMPEG_OUTPUT_OPT_VF="scale=trunc(iw/2)*2:trunc(ih/2)*2"
-FFMPEG_OUTPUT_OPT="-tag:v hvc1 -movflags +faststart"
-FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -max_muxing_queue_size 9999"
-FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -c:v libx265 -level:v 4.0"
-FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -b_strategy 2 -bf 2"
-FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -flags cgop -coder ac -pix_fmt yuv420p -crf 18"
-if [ "${VARIABLE_FRAME_RATE}" = "TRUE" ]; then
-  FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -fps_mode vfr"
-fi
-FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -bufsize 100M"
-if [ "${AUDIO}" = "TRUE" ]; then
-  FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -map 0:a:0? -c:a aac -aac_coder twoloop -ac 2 -ar 48000"
-fi
-FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -map 0:v:0? -map_chapters -1 -map -0:s -map_metadata -1"
-FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -fflags +bitexact -flags:v +bitexact -flags:a +bitexact"
-if [ "${ROTATE}" != "" ] && [ "$ROTATE" != "0" ]; then
-  if [ "${ROTATE}" = "90" ]; then
-    FFMPEG_OUTPUT_OPT_VF="${FFMPEG_OUTPUT_OPT_VF},transpose=1"
-  elif [ "${ROTATE}" = "180" ]; then
-    FFMPEG_OUTPUT_OPT_VF="${FFMPEG_OUTPUT_OPT_VF},hflip,vflip"
-  elif [ "${ROTATE}" = "270" ]; then
-    FFMPEG_OUTPUT_OPT_VF="${FFMPEG_OUTPUT_OPT_VF},transpose=2"
+if [ "${YT_DLP}" = "TRUE" ]; then
+  # yt-dlp only downloads; ffmpeg is kept from it (no merging, fixups or
+  # recoding outside the sandbox), and the downloaded video and sound are
+  # encoded together in the sandbox.
+  TEMP_DIR="$(mktemp -d "${OUTPUT_DIR}/.yt-dlp.XXXXXX")" || exit 1
+  TEMP_PATHS+=("${TEMP_DIR}")
+  YT_DLP_OPT=(--no-playlist --ffmpeg-location /nonexistent --fixup never --no-mtime)
+  YT_DLP_OPT+=(--format "bv*+ba/b" --format-sort "res,fps,hdr:12")
+  # Without merging, "bv*+ba" leaves media.f<VIDEO ID>.<ext> and
+  # media.f<AUDIO ID>.<ext>; "b" leaves media.<ext>. format_id tells which.
+  YT_DLP_OPT+=(--output "${TEMP_DIR}/media.%(ext)s")
+  YT_DLP_OPT+=(--print-to-file "%(format_id)s" "${TEMP_DIR}/format_id")
+  if [ -n "${REFERER}" ]; then
+    YT_DLP_OPT+=(--referer "${REFERER}")
   fi
-fi
-if [ "${CROP}" != "" ]; then
-  FFMPEG_OUTPUT_OPT_VF="${FFMPEG_OUTPUT_OPT_VF},crop=${CROP}"
-fi
-if [ "${ASPECT}" != "" ]; then
-  FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -aspect ${ASPECT}"
-fi
-if [ "${FFMPEG_OUTPUT_OPT_VF}" != "" ]; then
-  FFMPEG_OUTPUT_OPT="${FFMPEG_OUTPUT_OPT} -vf \"${FFMPEG_OUTPUT_OPT_VF}\""
-fi
-if [ "${INPUT_FILE}" != "" ]; then
-  if [ "${YT_DLP}" = "FALSE" ]; then
-    echo "ffmpeg ${FFMPEG_INPUT_OPT} -i \"${INPUT_FILE}\" ${FFMPEG_OUTPUT_OPT} ${OUTPUT_FILE}"
-    bash -c "ffmpeg ${FFMPEG_INPUT_OPT} -i \"${INPUT_FILE}\" ${FFMPEG_OUTPUT_OPT} ${OUTPUT_FILE}"
+  print_command yt-dlp "${YT_DLP_OPT[@]}" -- "${INPUT_FILE}"
+  yt-dlp "${YT_DLP_OPT[@]}" -- "${INPUT_FILE}" || exit 1
+  VIDEO=""
+  SOUND=""
+  FORMAT_ID="$(head -n 1 "${TEMP_DIR}/format_id" 2>/dev/null)"
+  if [[ "${FORMAT_ID}" == *+* ]]; then
+    VIDEO="$(compgen -G "${TEMP_DIR}/media.f${FORMAT_ID%%+*}.*" | head -n 1)"
+    SOUND="$(compgen -G "${TEMP_DIR}/media.f${FORMAT_ID#*+}.*" | head -n 1)"
   else
-    YT_DLP_OPT="--recode-video mp4"
-    YT_DLP_OPT="${YT_DLP_OPT} --format-sort \"vcodec:h265,quality,res,fps,hdr:12,acodec:aac\""
-    YT_DLP_OPT="${YT_DLP_OPT} --downloader-args 'ffmpeg:${FFMPEG_INPUT_OPT}'"
-    YT_DLP_OPT="${YT_DLP_OPT} --postprocessor-args 'ffmpeg:${FFMPEG_OUTPUT_OPT}'"
-    YT_DLP_OPT="${YT_DLP_OPT} --output ${OUTPUT_FILE}"
-    echo "yt-dlp ${YT_DLP_OPT} \"${INPUT_FILE}\""
-    bash -c "yt-dlp ${YT_DLP_OPT} \"${INPUT_FILE}\""
+    VIDEO="$(compgen -G "${TEMP_DIR}/media.*" | grep -v '\.part$\|\.ytdl$' | head -n 1)"
   fi
-  echo "chmod 600 ${OUTPUT_FILE}"
-  chmod 600 ${OUTPUT_FILE}
+  if [ -z "${VIDEO}" ]; then
+    echo "yt-dlp downloaded no video" >&2
+    exit 1
+  fi
+  if [ -n "${SOUND}" ]; then
+    encode "${OUTPUT_FILE}" "${VIDEO}" "${SOUND}"
+  else
+    encode "${OUTPUT_FILE}" "${VIDEO}"
+  fi
+  exit
 fi
 
-if [ "${M3U8}" = "TRUE" ]; then
-  rm -rfv download${DOWNLOAD_INDEX}.m3u8
-fi
+encode "${OUTPUT_FILE}" "${INPUT_FILE}"
