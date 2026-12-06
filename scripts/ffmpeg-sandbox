@@ -73,11 +73,6 @@ run_filtered() {
 }
 
 ulimit -c 0
-# Messages reach the terminal through filter_output, a pipe, and ffmpeg
-# shows no progress when its stderr is not a terminal: ask for it.
-if [ -t 2 ] && [ "${PROGRAM}" = "/usr/bin/ffmpeg" ]; then
-  set -- -stats "$@"
-fi
 if [ "${FFMPEG_SANDBOX}" = "off" ]; then
   echo "ffmpeg-sandbox: FFMPEG_SANDBOX=off, running ${PROGRAM} without a sandbox" >&2
   run_filtered "${PROGRAM}" "$@"
