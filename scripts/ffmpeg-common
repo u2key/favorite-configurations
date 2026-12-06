@@ -12,7 +12,10 @@ fi
 FFMPEG_SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 SANDBOX="${FFMPEG_SCRIPT_DIR}/ffmpeg-sandbox"
 LOOPBACK="${FFMPEG_SCRIPT_DIR}/ffmpeg-loopback"
-USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+# The User-Agent to send: keep it that of the browser (update it with the
+# browser). Sites that tie cookies to the browser (Cloudflare and others)
+# answer 403 unless it is the very User-Agent the cookies were given to.
+USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 MAX_PIXELS=$((16384 * 16384))  # refuse larger frames (memory bombs)
 ulimit -c 0                    # no core dumps holding cookies
 

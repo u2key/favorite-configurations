@@ -77,7 +77,7 @@ case "${ROTATE}" in
   0|90|180|270) ;;
   *) echo "--rotate takes 90, 180 or 270" >&2; exit 1 ;;
 esac
-if [ -n "${REFERER}" ] && ! [[ "${REFERER}" =~ ^https?:// ]]; then
+if [ -n "${REFERER}" ] && ! [[ "${REFERER}" =~ ^https?://[^[:space:][:cntrl:]]+$ ]]; then
   echo "--referer takes an http(s) URL" >&2
   exit 1
 fi
@@ -145,7 +145,7 @@ for INDEX in "${!INPUT_FILES[@]}"; do
     fi
     SHOWN="  (${LOOPBACK_URL} -> ${INPUT})"
     INPUT="${LOOPBACK_URL}"
-    FFMPEG_OPT+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}")
+    FFMPEG_OPT+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}" -icy 0)
     if [ -n "${REFERER}" ]; then
       FFMPEG_OPT+=(-referer "${REFERER}")
     fi
