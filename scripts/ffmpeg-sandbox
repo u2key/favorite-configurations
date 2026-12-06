@@ -74,9 +74,8 @@ run_filtered() {
 
 ulimit -c 0
 # Messages reach the terminal through filter_output, a pipe, and ffmpeg
-# shows no progress when its stderr is not a terminal: ask for it (also when
-# the caller's log copies it, FFMPEG_SANDBOX_STATS=1).
-if { [ -t 2 ] || [ "${FFMPEG_SANDBOX_STATS}" = "1" ]; } && [ "${PROGRAM}" = "/usr/bin/ffmpeg" ]; then
+# shows no progress when its stderr is not a terminal: ask for it.
+if [ -t 2 ] && [ "${PROGRAM}" = "/usr/bin/ffmpeg" ]; then
   set -- -stats "$@"
 fi
 if [ "${FFMPEG_SANDBOX}" = "off" ]; then
@@ -136,7 +135,7 @@ BWRAP_OPT+=(--chdir "${RW_PATHS[0]:-/tmp}")
 
 # The seccomp filter is read from file descriptor 9.
 SECCOMP_FILE="$(mktemp)" || exit 1
-if ! "${SCRIPT_DIR}/ffmpeg-seccomp" >"${SECCOMP_FILE}"; then
+if ! python3 -I "${SCRIPT_DIR}/ffmpeg-seccomp" >"${SECCOMP_FILE}"; then
   rm -f -- "${SECCOMP_FILE}"
   echo "ffmpeg-sandbox: could not make the seccomp filter" >&2
   exit 1
@@ -144,3 +143,8 @@ fi
 exec 9<"${SECCOMP_FILE}"
 rm -f -- "${SECCOMP_FILE}"
 run_filtered bwrap "${BWRAP_OPT[@]}" --seccomp 9 "${PROGRAM}" "$@"
+STATUS=$?
+if [ "${STATUS}" -eq 159 ]; then
+  echo "ffmpeg-sandbox: ${PROGRAM##*/} was killed by the seccomp filter (SIGSYS): it made a system call of another architecture than $(uname -m)" >&2
+fi
+exit "${STATUS}"

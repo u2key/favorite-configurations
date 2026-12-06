@@ -32,10 +32,7 @@
 #     --format FMT  --referer URL  --no-reconnect  --start T  --end T
 #     --variable-frame-rate  --no-audio  --rotate 90|180|270  --crop W:H:X:Y
 #     --aspect R  --log-level LEVEL
-#
-# What it and the programs it runs print is also written to a log in its
-# temporary directory (.ffmpeg-work.XXXXXX next to the output, removed on
-# exit); if it fails, the log is printed at the end.
+
 #
 # Safety:
 #   - ffmpeg, curl and yt-dlp, which read the untrusted data, run in a sandbox
@@ -133,7 +130,6 @@ if is_url "${INPUT_FILE}"; then
   ALLOW_HOSTS+=("$(url_host "${INPUT_FILE}")")
 fi
 make_work_dir "${OUTPUT_DIR}"
-start_log
 
 # Makes the URIs of an m3u8 playlist (stdin) absolute against URL $1.
 resolve_playlist() {
@@ -206,7 +202,7 @@ edit_playlist() {
     vi|vim|view|nvim|gvim|vim.*) editor+=(--cmd "set nomodeline" -c "set nomodeline") ;;
   esac
   while true; do
-    "${editor[@]}" "$1" >&"${TTY_OUT:-1}" 2>&"${TTY_ERR:-2}"
+    "${editor[@]}" "$1"
     check_playlist "$1" && return 0
     read -r -p "Edit again? [Y/n] " answer
     case "${answer}" in [nN]*) return 1 ;; esac
