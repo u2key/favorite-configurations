@@ -15,6 +15,7 @@
 #                               of the input URLs and their subdomains
 #                               (www.google.com -> .google.com), Secure for
 #                               https, without expiry
+#     --cookie NAME             the same, asking for the value (not echoed)
 #     --cookies FILE            send the cookies of FILE (a Netscape
 #                               cookies.txt) to the hosts they belong to; they
 #                               reach ffmpeg through a loopback redirect
@@ -23,13 +24,14 @@
 #     --crop W:H:X:Y  --aspect R  --log-level LEVEL
 #
 # ffmpeg, which reads the untrusted data, runs in a sandbox (ffmpeg-sandbox):
-# it sees only the file it converts and this directory.
+# it sees only the file it converts and an empty directory to write into;
+# what it writes is moved here only if it is a regular file. URLs reach it
+# through a loopback redirect (ffmpeg-loopback), so that neither they nor the
+# cookies appear on a command line.
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-SANDBOX="${SCRIPT_DIR}/ffmpeg-sandbox"
-LOOPBACK="${SCRIPT_DIR}/ffmpeg-loopback"
-USER_AGENT="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
-MAX_PIXELS=$((16384 * 16384))  # refuse larger pictures (memory bombs)
+# shellcheck source=ffmpeg-common
+source "${SCRIPT_DIR}/ffmpeg-common"
 
 LOG_LEVEL="warning"
 INPUT_FILES=()
@@ -43,14 +45,8 @@ CROP=""
 ASPECT=""
 PNG="FALSE"
 KEEP_ICC="FALSE"
-N13=$(LC_ALL=C tr -dc '1-9' </dev/urandom | head -c13)
+N13=$(LC_ALL=C tr -dc '1-9' </dev/urandom 2>/dev/null | head -c13)
 
-need_argument() {
-  if [ $# -lt 2 ] || [ -z "$2" ]; then
-    echo "Option $1 needs a value" >&2
-    exit 1
-  fi
-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --log-level) need_argument "$@"; LOG_LEVEL="$2"; shift 2 ;;
@@ -92,64 +88,13 @@ if [ -n "${COOKIES}" ]; then
   fi
   COOKIES="$(readlink -f -- "${COOKIES}")"
 fi
-# --cookie NAME=VALUE: write the cookies (with those of --cookies) into a
-# private temporary cookies.txt for the sites of the input URLs.
-COOKIE_DIR=""
-if [ ${#COOKIE_PAIRS[@]} -gt 0 ]; then
-  COOKIE_URLS=()
-  for INPUT in "${INPUT_FILES[@]}"; do
-    [[ "${INPUT}" =~ ^https?:// ]] && COOKIE_URLS+=("${INPUT}")
-  done
-  if [ ${#COOKIE_URLS[@]} -eq 0 ]; then
-    echo "--cookie needs an http(s) --input-file to know the site" >&2
-    exit 1
-  fi
-  COOKIE_DIR="$(mktemp -d)" || exit 1
-  install -m 600 /dev/null "${COOKIE_DIR}/cookies.txt" || exit 1
-  (
-    echo "# Netscape HTTP Cookie File"
-    if [ -n "${COOKIES}" ]; then
-      cat -- "${COOKIES}"
-    fi
-    printf '%s\n' "${COOKIE_PAIRS[@]}" | "${SCRIPT_DIR}/ffmpeg-cookies" "${COOKIE_URLS[@]}"
-  ) >"${COOKIE_DIR}/cookies.txt" || { rm -rf -- "${COOKIE_DIR}"; exit 1; }
-  COOKIES="${COOKIE_DIR}/cookies.txt"
-fi
-
-# Starts ffmpeg-loopback redirecting to URL $1 with the cookies, and sets
-# LOOPBACK_URL; stop_loopback stops it.
-LOOPBACK_PID=""
-start_loopback() {
-  coproc LOOPBACK_SERVER { exec "${LOOPBACK}" --redirect "$1" --cookies "${COOKIES}"; }
-  LOOPBACK_PID="${LOOPBACK_SERVER_PID}"
-  LOOPBACK_URL=""
-  read -r -t 10 LOOPBACK_URL <&"${LOOPBACK_SERVER[0]}"
-  if [ -z "${LOOPBACK_URL}" ]; then
-    echo "Could not start ffmpeg-loopback" >&2
-    stop_loopback
-    return 1
-  fi
-}
-stop_loopback() {
-  if [ -n "${LOOPBACK_PID}" ]; then
-    kill "${LOOPBACK_PID}" 2>/dev/null
-    wait "${LOOPBACK_PID}" 2>/dev/null
-    LOOPBACK_PID=""
-  fi
-}
-cleanup() {
-  stop_loopback
-  if [ -n "${COOKIE_DIR}" ]; then
-    rm -rf -- "${COOKIE_DIR}"
-  fi
-}
-trap cleanup EXIT
-
-# Prints a command, quoted so that it can be pasted back into a shell.
-print_command() {
-  printf '%q ' "$@"
-  echo
-}
+OUTPUT_DIR="$(pwd -P)"
+make_work_dir "${OUTPUT_DIR}"
+COOKIE_URLS=()
+for INPUT in "${INPUT_FILES[@]}"; do
+  is_url "${INPUT}" && COOKIE_URLS+=("${INPUT}")
+done
+prepare_cookies "${COOKIE_URLS[@]}"
 
 # Filters: drop the ICC profile, rotate, crop, then the output format.
 VF=""
@@ -176,24 +121,29 @@ else
   CODEC_OPT=(-c:v mjpeg -qmin 1 -q:v 1 -color_range pc)
 fi
 
-OUTPUT_DIR="$(pwd -P)"
 STATUS=0
 for INDEX in "${!INPUT_FILES[@]}"; do
   INPUT="${INPUT_FILES[${INDEX}]}"
   OUTPUT="${OUTPUT_DIR}/${N13}$(printf "%03d" "${INDEX}").${EXTENSION}"
-  SANDBOX_OPT=(--rw "${OUTPUT_DIR}")
+  if [ -e "${OUTPUT}" ]; then
+    echo "${OUTPUT} exists already" >&2
+    STATUS=1
+    continue
+  fi
+  RUN_DIR="$(mktemp -d "${WORK_DIR}/run.XXXXXX")" || exit 1
+  SANDBOX_OPT=(--rw "${RUN_DIR}")
+  SHOWN=""
   FFMPEG_OPT=(-nostdin -hide_banner -loglevel "${LOG_LEVEL}" -n)
   FFMPEG_OPT+=(-err_detect ignore_err -fflags +discardcorrupt -max_pixels "${MAX_PIXELS}")
   FFMPEG_OPT+=(-analyzeduration 50M -probesize 50M)
-  if [[ "${INPUT}" =~ ^https?:// ]]; then
+  if is_url "${INPUT}"; then
     SANDBOX_OPT+=(--net)
-    if [ -n "${COOKIES}" ]; then
-      if ! start_loopback "${INPUT}"; then
-        STATUS=1
-        continue
-      fi
-      INPUT="${LOOPBACK_URL}"
+    if ! start_loopback redirect "${INPUT}"; then
+      STATUS=1
+      continue
     fi
+    SHOWN="  (${LOOPBACK_URL} -> ${INPUT})"
+    INPUT="${LOOPBACK_URL}"
     FFMPEG_OPT+=(-protocol_whitelist http,https,tcp,tls,crypto -user_agent "${USER_AGENT}")
     if [ -n "${REFERER}" ]; then
       FFMPEG_OPT+=(-referer "${REFERER}")
@@ -223,14 +173,15 @@ for INDEX in "${!INPUT_FILES[@]}"; do
   if [ -n "${ASPECT}" ]; then
     FFMPEG_OPT+=(-aspect "${ASPECT}")
   fi
-  FFMPEG_OPT+=("${OUTPUT}")
+  FFMPEG_OPT+=(-f image2 "${RUN_DIR}/output.${EXTENSION}")
 
   print_command ffmpeg-sandbox "${SANDBOX_OPT[@]}" -- "${FFMPEG_OPT[@]}"
-  if "${SANDBOX}" "${SANDBOX_OPT[@]}" -- "${FFMPEG_OPT[@]}"; then
-    chmod 600 "${OUTPUT}"
-  else
+  [ -n "${SHOWN}" ] && echo "${SHOWN}"
+  if ! "${SANDBOX}" "${SANDBOX_OPT[@]}" -- "${FFMPEG_OPT[@]}" \
+       || ! publish "${RUN_DIR}/output.${EXTENSION}" "${OUTPUT}"; then
     STATUS=1
   fi
   stop_loopback
+  rm -rf -- "${RUN_DIR}"
 done
 exit "${STATUS}"

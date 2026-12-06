@@ -1,0 +1,100 @@
+#! /usr/bin/env python3
+"""Writes the seccomp filter of ffmpeg-sandbox (classic BPF, x86_64) to stdout.
+
+    ffmpeg-seccomp >filter.bpf      (then: bwrap --seccomp FD ...)
+
+The sandboxed programs (ffmpeg, curl, yt-dlp) need none of what it refuses:
+  - socket(AF_UNIX): with the host network shared, a UNIX socket could reach
+    the abstract sockets of the host, such as the X server (keystrokes,
+    screen); socketpair() stays allowed
+  - new namespaces (unshare, setns, clone with CLONE_NEW*; clone3 answers
+    ENOSYS so that libc falls back to clone), mounts, ptrace and reading or
+    writing other processes, keyrings, bpf, userfaultfd, perf events,
+    io_uring, kernel modules, kexec, reboot, swap, syslog, raw I/O ports
+  - the x32 ABI and any architecture but x86_64 (killed)
+Refused calls fail with EPERM.
+"""
+
+import struct
+import sys
+
+AUDIT_ARCH_X86_64 = 0xC000003E
+X32_SYSCALL_BIT = 0x40000000
+AF_UNIX = 1
+CLONE_NEW_FLAGS = 0x7E020080  # NEWNS NEWCGROUP NEWUTS NEWIPC NEWUSER NEWPID NEWNET NEWTIME
+EPERM, ENOSYS = 1, 38
+
+SYS_SOCKET, SYS_CLONE, SYS_CLONE3 = 41, 56, 435
+DENIED = {
+    "ptrace": 101, "syslog": 103, "vhangup": 153, "pivot_root": 155, "chroot": 161,
+    "acct": 163, "mount": 165, "umount2": 166, "swapon": 167, "swapoff": 168,
+    "reboot": 169, "iopl": 172, "ioperm": 173, "init_module": 175, "delete_module": 176,
+    "quotactl": 179, "lookup_dcookie": 212, "kexec_load": 246, "add_key": 248,
+    "request_key": 249, "keyctl": 250, "unshare": 272, "perf_event_open": 298,
+    "fanotify_init": 300, "name_to_handle_at": 303, "open_by_handle_at": 304,
+    "setns": 308, "process_vm_readv": 310, "process_vm_writev": 311,
+    "finit_module": 313, "kexec_file_load": 320, "bpf": 321, "userfaultfd": 323,
+    "io_uring_setup": 425, "io_uring_enter": 426, "io_uring_register": 427,
+    "open_tree": 428, "move_mount": 429, "fsopen": 430, "fsconfig": 431,
+    "fsmount": 432, "fspick": 433, "mount_setattr": 442,
+}
+
+# BPF instruction classes and fields
+LD_W_ABS = 0x20         # BPF_LD | BPF_W | BPF_ABS
+JEQ_K = 0x15            # BPF_JMP | BPF_JEQ | BPF_K
+JGE_K = 0x35            # BPF_JMP | BPF_JGE | BPF_K
+JSET_K = 0x45           # BPF_JMP | BPF_JSET | BPF_K
+RET_K = 0x06            # BPF_RET | BPF_K
+RET_KILL_PROCESS = 0x80000000
+RET_ALLOW = 0x7FFF0000
+RET_ERRNO = 0x00050000
+
+OFFSET_NR, OFFSET_ARCH, OFFSET_ARG0_LOW = 0, 4, 16
+
+
+def main():
+    program = []          # (code, jt, jf, k); jumps are to labels, resolved below
+    labels = {}
+
+    def emit(code, k=0, jt=0, jf=0):
+        program.append([code, jt, jf, k])
+
+    def label(name):
+        labels[name] = len(program)
+
+    emit(LD_W_ABS, OFFSET_ARCH)
+    emit(JEQ_K, AUDIT_ARCH_X86_64, 1, 0)
+    emit(RET_K, RET_KILL_PROCESS)
+    emit(LD_W_ABS, OFFSET_NR)
+    emit(JGE_K, X32_SYSCALL_BIT, "eperm", 0)
+    for number in sorted(DENIED.values()):
+        emit(JEQ_K, number, "eperm", 0)
+    emit(JEQ_K, SYS_CLONE3, "enosys", 0)
+    emit(JEQ_K, SYS_SOCKET, "socket", 0)
+    emit(JEQ_K, SYS_CLONE, "clone", 0)
+    emit(RET_K, RET_ALLOW)
+    label("socket")
+    emit(LD_W_ABS, OFFSET_ARG0_LOW)
+    emit(JEQ_K, AF_UNIX, "eperm", 0)
+    emit(RET_K, RET_ALLOW)
+    label("clone")
+    emit(LD_W_ABS, OFFSET_ARG0_LOW)
+    emit(JSET_K, CLONE_NEW_FLAGS, "eperm", 0)
+    emit(RET_K, RET_ALLOW)
+    label("eperm")
+    emit(RET_K, RET_ERRNO | EPERM)
+    label("enosys")
+    emit(RET_K, RET_ERRNO | ENOSYS)
+
+    out = bytearray()
+    for index, (code, jt, jf, k) in enumerate(program):
+        jt = labels[jt] - index - 1 if isinstance(jt, str) else jt
+        jf = labels[jf] - index - 1 if isinstance(jf, str) else jf
+        if not (0 <= jt <= 255 and 0 <= jf <= 255):
+            sys.exit("ffmpeg-seccomp: jump out of range")
+        out += struct.pack("<HBBI", code, jt, jf, k)
+    sys.stdout.buffer.write(out)
+
+
+if __name__ == "__main__":
+    main()

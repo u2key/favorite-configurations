@@ -1,20 +1,33 @@
 #! /bin/bash
-# Runs ffmpeg in a bubblewrap sandbox, so that an exploit of one of its
-# demuxers or decoders by a crafted download sees only what it is given:
-# system libraries, the directories of --rw (read-write) and the files or
-# directories of --ro (read-only); no home directory, no other files, no
-# network unless --net.
+# Runs ffmpeg (or curl, yt-dlp: --exec) in a bubblewrap sandbox, so that an
+# exploit of it by a crafted download is contained. Inside the sandbox the
+# program
+#   - sees only system libraries (/usr, parts of /etc), the directories of
+#     --rw (read-write) and the files or directories of --ro (read-only):
+#     no home directory, no other files, an empty /tmp
+#   - has no network unless --net; with --net it cannot open UNIX sockets,
+#     which could reach the abstract sockets of the host (X server)
+#   - cannot create namespaces, mount, ptrace, use io_uring, bpf, keyrings
+#     and other kernel interfaces it does not need (seccomp: ffmpeg-seccomp)
+#   - has no capabilities, its own session (no terminal input injection),
+#     stdin from /dev/null, no core dumps, an empty environment
+# Control characters in what it prints are removed, so that crafted text
+# cannot drive the terminal.
 #
-#   ffmpeg-sandbox [--net] [--rw DIR]... [--ro PATH]... -- FFMPEG_ARGUMENTS...
+#   ffmpeg-sandbox [--exec PROGRAM] [--net] [--rw DIR]... [--ro PATH]... -- ARGUMENTS...
 #
-# ffmpeg runs in the first --rw directory: give the other paths absolute.
-# Without bwrap it refuses to run, unless FFMPEG_SANDBOX=off is set.
+# The program runs in the first --rw directory (or /tmp): give the other
+# paths absolute. Without bwrap it refuses to run, unless FFMPEG_SANDBOX=off
+# is set.
 
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+PROGRAM="/usr/bin/ffmpeg"
 NET="FALSE"
 RW_PATHS=()
 RO_PATHS=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --exec) PROGRAM="$(readlink -f -- "$(command -v -- "$2")")" || { echo "ffmpeg-sandbox: no program $2" >&2; exit 2; }; shift 2 ;;
     --net) NET="TRUE"; shift ;;
     --rw) RW_PATHS+=("$(readlink -f -- "$2")"); shift 2 ;;
     --ro) RO_PATHS+=("$(readlink -f -- "$2")"); shift 2 ;;
@@ -22,13 +35,28 @@ while [ $# -gt 0 ]; do
     *) echo "ffmpeg-sandbox: undefined option: $1" >&2; exit 2 ;;
   esac
 done
+if [ ! -x "${PROGRAM}" ]; then
+  echo "ffmpeg-sandbox: cannot run ${PROGRAM}" >&2
+  exit 2
+fi
 
+# Removes C0 control characters but tab, newline and carriage return, DEL
+# and the C1 controls (U+0080-U+009F) from the program's messages.
+filter_output() {
+  LC_ALL=C sed -u -e 's/[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]//g' -e 's/\xc2[\x80-\x9f]//g'
+}
+
+ulimit -c 0
 if [ "${FFMPEG_SANDBOX}" = "off" ]; then
-  echo "ffmpeg-sandbox: FFMPEG_SANDBOX=off, running ffmpeg without a sandbox" >&2
-  exec ffmpeg "$@"
+  echo "ffmpeg-sandbox: FFMPEG_SANDBOX=off, running ${PROGRAM} without a sandbox" >&2
+  exec "${PROGRAM}" "$@" </dev/null 2> >(filter_output >&2)
 fi
 if ! command -v bwrap >/dev/null 2>&1; then
-  echo "ffmpeg-sandbox: bwrap (bubblewrap) is not installed; install it, or set FFMPEG_SANDBOX=off to run ffmpeg unconfined" >&2
+  echo "ffmpeg-sandbox: bwrap (bubblewrap) is not installed; install it, or set FFMPEG_SANDBOX=off to run unconfined" >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "ffmpeg-sandbox: python3 is needed for the seccomp filter (ffmpeg-seccomp)" >&2
   exit 1
 fi
 
@@ -37,8 +65,9 @@ BWRAP_OPT=(
   --symlink usr/bin /bin --symlink usr/sbin /sbin
   --symlink usr/lib /lib --symlink usr/lib64 /lib64
   --proc /proc --dev /dev --tmpfs /tmp
-  --unshare-all --die-with-parent --new-session --cap-drop ALL
-  --clearenv --setenv PATH /usr/bin --setenv HOME /tmp --setenv LANG C.UTF-8
+  --unshare-all --unshare-user --disable-userns
+  --die-with-parent --new-session --cap-drop ALL
+  --clearenv --setenv PATH /usr/bin --setenv HOME /tmp --setenv TMPDIR /tmp --setenv LANG C.UTF-8
 )
 # Dynamic linker, TLS certificates, fonts and time zone.
 for ETC in /etc/ld.so.cache /etc/ld.so.conf /etc/ld.so.conf.d /etc/alternatives \
@@ -58,6 +87,11 @@ if [ "${NET}" = "TRUE" ]; then
   # /etc/resolv.conf is often a link into /run.
   [ -e /etc/resolv.conf ] && BWRAP_OPT+=(--ro-bind "$(readlink -f /etc/resolv.conf)" /etc/resolv.conf)
 fi
+# A program outside /usr (yt-dlp in a home directory) is bound read-only.
+case "${PROGRAM}" in
+  /usr/*) ;;
+  *) BWRAP_OPT+=(--ro-bind "${PROGRAM}" "${PROGRAM}") ;;
+esac
 # Read-write directories first, read-only paths on top of them.
 for P in "${RW_PATHS[@]}"; do
   BWRAP_OPT+=(--bind "${P}" "${P}")
@@ -65,7 +99,8 @@ done
 for P in "${RO_PATHS[@]}"; do
   BWRAP_OPT+=(--ro-bind "${P}" "${P}")
 done
-# Relative paths of the arguments are taken from the first --rw directory.
 BWRAP_OPT+=(--chdir "${RW_PATHS[0]:-/tmp}")
 
-exec bwrap "${BWRAP_OPT[@]}" /usr/bin/ffmpeg "$@"
+# The seccomp filter is read from file descriptor 9.
+exec 9< <("${SCRIPT_DIR}/ffmpeg-seccomp")
+exec bwrap "${BWRAP_OPT[@]}" --seccomp 9 "${PROGRAM}" "$@" </dev/null 2> >(filter_output >&2)
