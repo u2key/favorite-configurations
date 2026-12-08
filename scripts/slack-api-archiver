@@ -1,7 +1,7 @@
 #! /usr/bin/python3
 
 import os
-import mysql.connector
+import sqlite3
 import sys
 import re
 import requests
@@ -23,132 +23,92 @@ SLACK_REPLIES    = "https://slack.com/api/conversations.replies"
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
-class MySQLManager():
-  mysql_connection = None
-  mysql_cursor = None
-  def __del__(self):
-    self.disconnect()
-  def connect(self):
-    self.mysql_connection = mysql.connector.connect(
-      user=MYSQL_USERNAME,
-      password=MYSQL_PASSWORD,
-      host="127.0.0.1",
-      database=MYSQL_DATABASE
-    )
-    if not self.mysql_connection.is_connected():
-      raise Exception("Connection Failed")
-    else:
-      print("Connected")
-    self.mysql_cursor = self.mysql_connection.cursor(dictionary=True)
-  def disconnect(self):
-    if self.mysql_cursor is not None:
-      self.mysql_cursor.close
-      self.mysql_cursor = None
-    if self.mysql_connection is not None:
-      self.mysql_connection.close
-      self.mysql_connection = None
-  def select(self, query):
-    self.mysql_cursor.execute(query)
-    result = self.mysql_cursor.fetchall()
-    return result
-  def insert(self, query):
-    self.mysql_cursor.execute(query)
-    self.mysql_connection.commit()
-  def update(self, query):
-    self.mysql_cursor.execute(query)
-    self.mysql_connection.commit()
-  def execute(self, query, params=()):
-    # Values are passed separately, so names with quotes cannot break the query.
-    self.mysql_cursor.execute(query, params)
-    if self.mysql_cursor.with_rows:
-      return self.mysql_cursor.fetchall()
-    self.mysql_connection.commit()
-    return []
+# The SQLite database of file-uploader (the Node.js version). Where it is:
+# FILE_UPLOADER_DB in the environment or in slack_api_secret.py, e.g.
+#   FILE_UPLOADER_DB = "/home/ubuntu/webserver/file-uploader/data/file-uploader.sqlite3"
+# (the db_path of file-uploader's config.json). The server creates it and its tables at
+# its first start. The user running cron needs write access to the file and its folder
+# (SQLite puts the -wal / -shm files next to it).
+def db_connect():
+  path = os.environ.get("FILE_UPLOADER_DB", "") or globals().get("FILE_UPLOADER_DB", "")
+  if not path:
+    raise SystemExit("Set FILE_UPLOADER_DB (environment or slack_api_secret.py) to file-uploader's SQLite database.")
+  if not os.path.exists(path):
+    raise SystemExit(f"{path} does not exist (file-uploader creates it at its first start).")
+  # The server keeps the database open at the same time: wait for its writes to end.
+  connection = sqlite3.connect(path, timeout=30)
+  connection.row_factory = sqlite3.Row
+  connection.execute("PRAGMA busy_timeout = 30000")
+  return connection
 
-# Tables and columns that this script and the slack-archiver page (file-uploader
-# repository) expect. ensure_schema() runs at start-up: a missing table is created and
-# missing columns are added. Columns that exist with another type are only reported,
-# because changing them could cut off archived data.
+def db_query(connection, sql, params=()):
+  # Values are passed separately, so names with quotes cannot break the query.
+  cursor = connection.execute(sql, params)
+  rows = cursor.fetchall()
+  connection.commit()
+  return rows
+
+TABLE = "SlackArchivedData"
+
+# Attached files go to file-uploader's slack_dir (config.json) + "/files", where the
+# slack-archiver page serves them. SLACK_FILES_DIR in slack_api_secret.py to change it.
+FILES_DIR = globals().get("SLACK_FILES_DIR", "/home/ubuntu/webserver/nginx-root/slack-archiver/files")
+
+# Tables and columns that this script and the slack-archiver page expect. file-uploader
+# creates them at its first start; ensure_schema() adds what an older database misses.
 SCHEMA = {
-  MYSQL_TABLE: [
-    ("id",        "int NOT NULL AUTO_INCREMENT"),
-    ("user",      "text"),
-    ("channel",   "text"),
-    ("text",      "mediumtext"),
-    ("name",      "text"),
-    ("data",      "text"),
-    ("date",      "varchar(10)"),
-    ("time",      "varchar(8)"),
-    ("thread_ts", "varchar(32) DEFAULT NULL"),
+  TABLE: [
+    ("id",        "INTEGER PRIMARY KEY AUTOINCREMENT"),
+    ("user",      "TEXT"),
+    ("channel",   "TEXT"),
+    ("text",      "TEXT"),
+    ("name",      "TEXT"),
+    ("data",      "TEXT"),
+    ("date",      "TEXT"),
+    ("time",      "TEXT"),
+    ("thread_ts", "TEXT DEFAULT NULL"),
   ],
   "SlackUsers": [
-    ("id",        "int NOT NULL AUTO_INCREMENT"),
-    ("user_id",   "text"),
-    ("user_name", "text"),
-    ("icon_url",  "text"),
+    ("id",        "INTEGER PRIMARY KEY AUTOINCREMENT"),
+    ("user_id",   "TEXT"),
+    ("user_name", "TEXT"),
+    ("icon_url",  "TEXT"),
   ],
 }
 
-# Column types by kind. Strings, dates and times hold the same values here ("2026-12-04"),
-# so they are not reported. Text that may be too short for a long message is widened.
-STRING_LIKE = {"string", "text", "mediumtext", "longtext", "date"}
-SAFE_WIDENING = {("text", "mediumtext"), ("string", "mediumtext"), ("text", "longtext"), ("mediumtext", "longtext"), ("string", "text")}
-def column_family(column_type):
-  base = column_type.lower().split("(")[0].split(" ")[0]
-  if base in ("varchar", "char", "tinytext"):
-    return "string"
-  if base in ("date", "time", "datetime", "timestamp"):
-    return "date"
-  if base in ("int", "integer", "bigint", "smallint", "mediumint", "tinyint"):
-    return "int"
-  return base
-
-def ensure_schema(manager):
+def ensure_schema(db):
   for table, columns in SCHEMA.items():
-    found = manager.execute(
-      "SELECT COLUMN_NAME, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s",
-      (table,))
+    found = db_query(db, f"PRAGMA table_info({table})")
     if len(found) == 0:
-      definition = ", ".join(f"`{name}` {kind}" for name, kind in columns)
-      manager.execute(f"CREATE TABLE `{table}` ({definition}, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci")
+      definition = ", ".join(f"{name} {kind}" for name, kind in columns)
+      db_query(db, f"CREATE TABLE {table} ({definition})")
       print(f"Schema: created table {table}")
       continue
-    existing = {row['COLUMN_NAME'].lower(): str(row['COLUMN_TYPE']).lower() for row in found}
+    existing = {row["name"].lower() for row in found}
     for name, kind in columns:
       if name.lower() not in existing:
-        manager.execute(f"ALTER TABLE `{table}` ADD COLUMN `{name}` {kind}")
+        db_query(db, f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         print(f"Schema: added {table}.{name} ({kind})")
-      else:
-        have = column_family(existing[name.lower()])
-        want = column_family(kind)
-        if have == want:
-          continue
-        if (have, want) in SAFE_WIDENING:
-          # Only ever made larger, so nothing archived can be cut off.
-          manager.execute(f"ALTER TABLE `{table}` MODIFY COLUMN `{name}` {kind}")
-          print(f"Schema: widened {table}.{name} from {existing[name.lower()]} to {kind}")
-        elif not ({have, want} <= STRING_LIKE):
-          print(f"Schema: {table}.{name} is {existing[name.lower()]}, expected {kind} (left as it is)")
 
-man = MySQLManager()
-man.connect()
-ensure_schema(man)
+db = db_connect()
+print("Connected")
+ensure_schema(db)
 
-def mysql_insert(user, channel, text, name, data, date, time, thread_ts):
-  text = text.replace('\\', '\\\\').replace('\'', '\\\'')
-  result = man.select(f"select * from {MYSQL_TABLE} where date='{date}' and time='{time}' and name='{name}' and text='{text}'")
+def db_insert(user, channel, text, name, data, date, time, thread_ts):
+  result = db_query(db,
+    f"SELECT id, thread_ts FROM {TABLE} WHERE date = ? AND time = ? AND name = ? AND text = ?",
+    (date, time, name, text))
   if len(result) == 0:
     print("Insert")
-    tts = f"'{thread_ts}'" if thread_ts else "NULL"
-    man.insert(f"insert into {MYSQL_TABLE}(id,user,channel,text,name,data,date,time,thread_ts) values(0,'{user}','{channel}','{text}','{name}','{data}','{date}','{time}',{tts});")
+    db_query(db,
+      f"INSERT INTO {TABLE} (user, channel, text, name, data, date, time, thread_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      (user, channel, text, name, data, date, time, thread_ts or None))
     return True
   else:
     record = result[0]
-    existing_id = record['id']
-    existing_ts = record['thread_ts']
-    if (existing_ts is None or existing_ts == '') and thread_ts:
+    if not record['thread_ts'] and thread_ts:
       print("Update thread_ts")
-      man.update(f"UPDATE {MYSQL_TABLE} SET thread_ts='{thread_ts}' WHERE id={existing_id};")
+      db_query(db, f"UPDATE {TABLE} SET thread_ts = ? WHERE id = ?", (thread_ts, record['id']))
       return True
   return False
 
@@ -196,11 +156,11 @@ def get_users():
     users[user_id] = re.sub(r"[\u3000 \t]", "", name)
     profile = mem.get('profile', {})
     icon_url = profile.get('image_72') or profile.get('image_48') or ""
-    result = man.execute("SELECT id, icon_url FROM SlackUsers WHERE user_id=%s", (user_id,))
+    result = db_query(db, "SELECT id, icon_url FROM SlackUsers WHERE user_id = ?", (user_id,))
     if len(result) == 0:
-      man.execute("INSERT INTO SlackUsers(id,user_id,user_name,icon_url) VALUES(0,%s,%s,%s)", (user_id, users[user_id], icon_url))
+      db_query(db, "INSERT INTO SlackUsers (user_id, user_name, icon_url) VALUES (?, ?, ?)", (user_id, users[user_id], icon_url))
     elif icon_url and result[0]['icon_url'] != icon_url:
-      man.execute("UPDATE SlackUsers SET icon_url=%s WHERE user_id=%s", (icon_url, user_id))
+      db_query(db, "UPDATE SlackUsers SET icon_url = ? WHERE user_id = ?", (icon_url, user_id))
       print(f"Icon updated: {users[user_id]}")
   return users
 
@@ -274,18 +234,18 @@ def get_hist(ch_id, ch_name, start_ts, end_ts, users):
 
 def forward_text(user, ch, text, date, time, thread_ts):
   #if ch == "general-2026": ch = "general-2025"
-  mysql_insert(user, ch, text, '', '', date, time, thread_ts)
+  db_insert(user, ch, text, '', '', date, time, thread_ts)
   print(f"{date} {time} {user}@{ch} {text}")
 
 def forward_file(user, ch, name, URL, date, time, timestamp, thread_ts):
   #if ch == "general-2026": ch = "general-2025"
   headers = {"Authorization": f"Bearer {SLACK_API_TOKEN}"}
   raw     = requests.get(URL, headers=headers, allow_redirects=True, stream=True).content
-  full_parent_path = f"/home/ubuntu/webserver/nginx-root/slack-archiver/files/{timestamp}/"
+  full_parent_path = f"{FILES_DIR}/{timestamp}/"
   parent_path = f"files/{timestamp}/"
   file_ext = name.split('.')[-1]
   file_name = f"{name}.txt" if "php" in file_ext else f"{name}"
-  status = mysql_insert(user, ch, '', name, f"{parent_path}{file_name}", date, time, thread_ts)
+  status = db_insert(user, ch, '', name, f"{parent_path}{file_name}", date, time, thread_ts)
   if status:
     if not os.path.exists(full_parent_path):
       os.mkdir(full_parent_path)

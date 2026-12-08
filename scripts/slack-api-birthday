@@ -1,8 +1,9 @@
 #! /usr/bin/python3
 
 import os
+import sqlite3
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
-import mysql.connector
+import html
 import requests
 import json
 from datetime import datetime, date
@@ -11,54 +12,51 @@ from slack_api_secret import *
 
 url = "https://slack.com/api/chat.postMessage"
 
-class MySQLManager():
-  mysql_connection = None
-  mysql_cursor = None
-  def __del__(self):
-    self.disconnect()
-  def connect(self):
-    self.mysql_connection = mysql.connector.connect(
-      user=MYSQL_USERNAME,
-      password=MYSQL_PASSWORD,
-      host="localhost",
-      database=MYSQL_DATABASE
-    )
-    if not self.mysql_connection.is_connected():
-      raise Exception("Connection Failed")
-    else:
-      print("Connected")
-    self.mysql_cursor = self.mysql_connection.cursor(dictionary=True)
-  def disconnect(self):
-    if self.mysql_cursor is not None:
-      self.mysql_cursor.close
-      self.mysql_cursor = None
-    if self.mysql_connection is not None:
-      self.mysql_connection.close
-      self.mysql_connection = None
-  def select(self, query):
-    self.mysql_cursor.execute(query)
-    result = self.mysql_cursor.fetchall()
-    return result
-  def insert(self, query):
-    self.mysql_cursor.execute(query)
-    self.mysql_connection.commit()
-  def update(self, query):
-    self.mysql_cursor.execute(query)
-    self.mysql_connection.commit()
+# The SQLite database of file-uploader (the Node.js version). Where it is:
+# FILE_UPLOADER_DB in the environment or in slack_api_secret.py, e.g.
+#   FILE_UPLOADER_DB = "/home/ubuntu/webserver/file-uploader/data/file-uploader.sqlite3"
+# (the db_path of file-uploader's config.json). The server creates it and its tables at
+# its first start. The user running cron needs write access to the file and its folder
+# (SQLite puts the -wal / -shm files next to it).
+def db_connect():
+  path = os.environ.get("FILE_UPLOADER_DB", "") or globals().get("FILE_UPLOADER_DB", "")
+  if not path:
+    raise SystemExit("Set FILE_UPLOADER_DB (environment or slack_api_secret.py) to file-uploader's SQLite database.")
+  if not os.path.exists(path):
+    raise SystemExit(f"{path} does not exist (file-uploader creates it at its first start).")
+  # The server keeps the database open at the same time: wait for its writes to end.
+  connection = sqlite3.connect(path, timeout=30)
+  connection.row_factory = sqlite3.Row
+  connection.execute("PRAGMA busy_timeout = 30000")
+  return connection
+
+def db_query(connection, sql, params=()):
+  # Values are passed separately, so names with quotes cannot break the query.
+  cursor = connection.execute(sql, params)
+  rows = cursor.fetchall()
+  connection.commit()
+  return rows
+
+# Names and favorites are stored HTML-escaped by file-uploader (spaces as "_"). Slack
+# wants only &, < and > escaped, so the others are turned back.
+def for_slack(value):
+  value = html.unescape(str(value or ""))
+  return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 def main():
   today = date.today()
-  man = MySQLManager()
-  man.connect()
-  result = man.select(f"select * from Birthday where month='{today.month}' and day='{today.day}'");
+  db = db_connect()
+  result = db_query(db,
+    "SELECT * FROM Birthday WHERE CAST(month AS INTEGER) = ? AND CAST(day AS INTEGER) = ?",
+    (today.month, today.day))
   if len(result) == 0:
     print(f"今日が誕生日の人はいませんでした")
     exit(0)
   else:
     for data in result:
-      msg = f"今日は【{data['user_name']}】さんの誕生日 :birthday:"
-      if data['favorite'] != "":
-        msg = f"{msg}\nすきなものは【{data['favorite']}】です"
+      msg = f"今日は【{for_slack(data['user_name'])}】さんの誕生日 :birthday:"
+      if data['favorite']:
+        msg = f"{msg}\nすきなものは【{for_slack(data['favorite'])}】です"
       else:
         msg = f"{msg}\nすきなものは【未登録】です"
       print(f"{msg}")
